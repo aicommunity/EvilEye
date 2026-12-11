@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ApiError } from './client';
-import { formatApiError, isTimeoutApiError } from './formatApiError';
+import { formatApiError, formatAuthError, isTimeoutApiError } from './formatApiError';
 
 const t = (key: string) => key;
 
@@ -13,6 +13,16 @@ describe('formatApiError', () => {
   it('maps state timeout detail to serverBusy', () => {
     const err = new ApiError(503, 'state_cameras timeout');
     expect(formatApiError(err, t)).toBe('common.serverBusy');
+  });
+
+  it('maps a wrong password to a login message', () => {
+    const err = new ApiError(401, 'Invalid username or password');
+    expect(formatAuthError(err, t)).toBe('auth.badPassword');
+  });
+
+  it('maps an IP ban to a temporary lock message', () => {
+    const err = new ApiError(403, 'IP banned');
+    expect(formatAuthError(err, t)).toBe('auth.ipBanned');
   });
 
   it('passes through non-timeout messages', () => {

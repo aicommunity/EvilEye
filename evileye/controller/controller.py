@@ -1453,6 +1453,11 @@ class Controller(ControllerProcessingMixin):
         if self._database_service is not None:
             self.logger.info("Controller shutdown: stopping database adapters")
             self._database_service.stop_adapters()
+            # A long objects queue is spilled in the adapter, but an in-flight
+            # write may still hold a pool connection. Do not disconnect until
+            # those workers leave, or the rest of the queue fails with
+            # "connection pool is unavailable".
+            self._database_service.wait_for_adapter_workers(30.0)
             if self.db_controller is not None:
                 # TD-AUD-JOBS: close the job row before disconnecting so
                 # finish_time/is_terminated reflect the real run end.

@@ -102,6 +102,9 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         self._spooled_items = 0
         self._replayed_items = 0
         self._consecutive_write_failures = 0
+        # A long objects queue cannot be inserted before process exit. Spill
+        # it to pg_spool instead of leaving it in memory when the pool closes.
+        self._spill_on_stop = False
 
     def _ensure_spool(self):
         if self._spool is not None:
@@ -167,7 +170,19 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             self.query_thread.start()
 
     def stop(self) -> None:
+        try:
+            pending_now = self.queue_in.qsize()
+        except Exception:
+            pending_now = 0
+        # A handful of rows still go through Postgres. A long backlog is
+        # written to the local spool so shutdown does not drop it.
+        spill = (
+            self.storage_backend == "postgres"
+            and isinstance(pending_now, int)
+            and pending_now >= 32
+        )
         with self._lifecycle_lock:
+            self._spill_on_stop = spill
             self._closing = True
             self.run_flag = False
             thread = self.query_thread
@@ -175,8 +190,17 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
                 pending = self.queue_in.qsize()
             except Exception:
                 pending = "unknown"
+        if spill and isinstance(pending, int) and pending > 0:
+            self.logger.info(
+                "Database adapter '%s' spilling %s queued items to pg_spool on stop",
+                self.event_name,
+                pending,
+            )
 
         if thread is None or not thread.is_alive():
+            if spill:
+                self._drain_queue_to_spool()
+                return
             if pending:
                 error = RuntimeError(
                     f"database adapter has {pending} pending items but no running worker"
@@ -190,7 +214,12 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         if thread is current_thread():
             return
 
-        thread.join(timeout=self.stop_timeout_secs)
+        join_timeout = self.stop_timeout_secs
+        if self._spill_on_stop and isinstance(pending, int):
+            join_timeout = min(45.0, max(self.stop_timeout_secs, pending * 0.02))
+        thread.join(timeout=join_timeout)
+        if self._spill_on_stop and not thread.is_alive():
+            self._drain_queue_to_spool()
         if thread.is_alive():
             try:
                 pending = self.queue_in.qsize()
@@ -342,6 +371,9 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             except Empty:
                 if self.run_flag and self._spool_has_pending():
                     self._try_replay_spool()
+                continue
+            if self._spill_on_stop and self.storage_backend == "postgres":
+                self._spool_taken_queue_item(item)
                 continue
             _, error = self.error_handler.execute_with_retry(
                 lambda: self._process_queue_item(item),
@@ -583,6 +615,29 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
                 except Exception:
                     pass
         return _render_sql(query)
+
+    def _spool_taken_queue_item(self, item: Any) -> bool:
+        """Persist one dequeued item without touching PostgreSQL."""
+        record = self._queue_item_spool_record(item)
+        spool = self._ensure_spool()
+        if record is not None and spool is not None and spool.append(record):
+            self._spooled_items += 1
+            return True
+        self._record_failure(
+            "spill queued item on stop",
+            RuntimeError("could not spool a queued database item during shutdown"),
+            category="terminal_write",
+        )
+        return False
+
+    def _drain_queue_to_spool(self) -> None:
+        """Move whatever is still queued onto pg_spool. The worker must be stopped."""
+        while True:
+            try:
+                item = self.queue_in.get_nowait()
+            except Empty:
+                return
+            self._spool_taken_queue_item(item)
 
     def _queue_item_spool_record(self, item: Any) -> Optional[dict[str, Any]]:
         if not isinstance(item, tuple):

@@ -39,6 +39,10 @@ const en: Dict = {
     mismatch: 'Passwords do not match',
     success: 'Signed in',
     loginFail: 'Sign-in failed',
+    badPassword:
+      'Wrong username or password. Recording keeps running — try again.',
+    ipBanned:
+      'Too many failed attempts. Sign-in is temporarily blocked; wait and retry. The system keeps running.',
     registerFail: 'Registration failed',
     registerSubmitted: 'Registration submitted',
     mustChangeTitle: 'Set administrator password',
@@ -183,6 +187,8 @@ const en: Dict = {
       reconnecting: 'Reconnecting…',
       stale: 'Stale preview',
       noPreview: 'No preview',
+      waitingFrame: 'Frame is stale; waiting for the next one. Recording continues.',
+      previewRetry: 'Preview dropped; retrying. Recording continues.',
     },
     stream: {
       title: 'Video stream',
