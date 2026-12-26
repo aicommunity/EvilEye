@@ -275,6 +275,16 @@ def test_source_read_errors_are_retried_instead_of_ending_the_source(mode):
     assert stats["degraded"] is False and stats["failed"] is False
 
 
+def test_source_stop_with_backpressure_is_not_a_capture_error():
+    source = _source("stop-full", queue_size=1, config={"total": 10})
+    try:
+        _wait(lambda: source._module is not None and source._module.index >= 2, 5)
+    finally:
+        source.stop()
+    assert not source.degraded
+    assert not source.get_runtime_stats()["failed"]
+
+
 def test_source_error_burst_reopens_the_source():
     _FlakySource.opens = 0
     source = _source("burst", error_burst_limit=2, config={"total": 2, "fail_calls": [1, 2]})
