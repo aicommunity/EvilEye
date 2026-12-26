@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import datetime
-import os
+import uuid
+import psycopg2
+from dataclasses import dataclass
+from .pg_spool import PgSpool, SpoolRecord
 from typing import Any, Optional, Dict
 from ..core.base_class import EvilEyeBase
 from ..core.interfaces import IDatabaseAdapter
@@ -9,7 +12,7 @@ from .database_controller_pg import DatabaseControllerPg
 from .database_error_handler import DatabaseErrorHandler
 import time
 from threading import Lock, Thread, current_thread
-from queue import Queue, Empty
+from queue import Queue, Empty, Full
 from abc import abstractmethod, ABC
 
 
@@ -64,6 +67,12 @@ def _spool_event_class(event_type: str):
     }.get(event_type)
 
 
+@dataclass(frozen=True)
+class PendingWrite:
+    item: tuple
+    operation_id: str
+
+
 class DatabaseAdapterBase(EvilEyeBase, ABC):
     # Distinguishes PostgreSQL adapters from JSON journal adapters in shared
     # code paths (table-name collection, spooling). Audit 2026-11 (D2).
@@ -99,9 +108,15 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         # Only PostgreSQL adapters spill to disk; the JSON journal is already
         # file-based.
         self._spool = None
+        self._spool_lock = Lock()
+        self._operation_id = None
+        self._next_replay = 0.0
+        self._media_failed = False
+        self.preview_write_failures = 0
+        self.frame_write_failures = 0
         self._spooled_items = 0
         self._replayed_items = 0
-        self._consecutive_write_failures = 0
+        self._pending_write = None
         # A long objects queue cannot be inserted before process exit. Spill
         # it to pg_spool instead of leaving it in memory when the pool closes.
         self._spill_on_stop = False
@@ -111,7 +126,6 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             return self._spool
         if self.storage_backend != "postgres":
             return None
-        from .pg_spool import PgSpool
 
         image_dir = "EvilEyeData"
         try:
@@ -119,7 +133,9 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         except Exception:
             pass
         namespace = self.event_name or self.__class__.__name__
-        self._spool = PgSpool(image_dir, namespace=namespace, logger=self.logger)
+        with self._spool_lock:
+            if self._spool is None:
+                self._spool = PgSpool(image_dir, namespace=namespace, logger=self.logger)
         return self._spool
 
     def set_params_impl(self) -> None:
@@ -198,7 +214,7 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             )
 
         if thread is None or not thread.is_alive():
-            if spill:
+            if self.storage_backend == "postgres" and (pending or self._pending_write):
                 self._drain_queue_to_spool()
                 return
             if pending:
@@ -295,8 +311,13 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         spool = self._ensure_spool()
         if spool is None:
             return False
-        record = self._deferred_spool_record(operation, event)
+        try:
+            record = self._deferred_spool_record(operation, event)
+        except Exception as exc:
+            self.logger.error("Cannot serialize %s: %s", operation, type(exc).__name__)
+            return False
         if record is not None and spool.append(record):
+            self._after_accept(operation, event)
             self._spooled_items += 1
             self.degraded = True
             self.last_error = (
@@ -350,6 +371,7 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             "event_name": self.event_name,
             "queue_size": pending,
             "queue_maxsize": self.queue_maxsize,
+            "pending_spill": int(self._pending_write is not None),
             "queue_failures": self.queue_failures,
             "enqueue_rejections": self.enqueue_rejections,
             "terminal_write_failures": self.terminal_write_failures,
@@ -357,72 +379,104 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             "worker_alive": bool(self.query_thread and self.query_thread.is_alive()),
             "closing": self._closing,
             "shutdown_timeouts": self.shutdown_timeouts,
-            "degraded": self.degraded,
+            "degraded": bool(self.degraded or getattr(self._spool, "quarantined", 0)
+                             or getattr(self._spool, "cleanup_failures", 0)),
             "last_error": self.last_error,
             "spooled_items": self._spooled_items,
+            "spool_rejections": getattr(self._spool, "rejected", 0),
+            "spool_quarantined": getattr(self._spool, "quarantined", 0),
+            "spool_cleanup_failures": getattr(self._spool, "cleanup_failures", 0),
+            "preview_write_failures": self.preview_write_failures,
+            "frame_write_failures": self.frame_write_failures,
             "replayed_items": self._replayed_items,
         }
 
+    def _after_accept(self, operation, event):
+        pass
+
+    def _record_media_result(self, saved):
+        preview, frame = saved
+        if not (preview and frame):
+            self._media_failed = True
+            self.preview_write_failures += int(not preview)
+            self.frame_write_failures += int(not frame)
+            self._record_failure("save event images", OSError(
+                f"preview_saved={preview}, frame_saved={frame}"), category="terminal_write")
+        return saved
+
+    def _save_json_images(self, event, image, preview_path, frame_path):
+        from .event_image_paths import owner_from_event, write_owner_sidecar
+        from .image_storage_service import ImageStorageService
+        import os
+
+        storage = getattr(self, "_image_storage", None) or ImageStorageService(self.image_dir, 320, 240)
+        preview, frame = self._record_media_result(storage.save_image_simple(preview_path, frame_path, image))
+        owner = owner_from_event(event)
+        if preview:
+            write_owner_sidecar(os.path.join(self.image_dir, preview_path), owner)
+        if frame:
+            write_owner_sidecar(os.path.join(self.image_dir, frame_path), owner)
+        return preview_path if preview else "", frame_path if frame else ""
+
+    def _checked_write(self, query, data):
+        if self._operation_id and isinstance(self.db_controller, DatabaseControllerPg):
+            return self.db_controller.write_once(self._operation_id, query, data)
+        return self.db_controller.query_once(query, data)
+
+    def _acknowledge(self, operation_id):
+        if isinstance(self.db_controller, DatabaseControllerPg):
+            self.db_controller.acknowledge_write(operation_id)
+
     def _execute_query(self) -> None:
-        """Retry transient writes; spool items that cannot be saved (audit A5)."""
-        while self.run_flag or not self.queue_in.empty():
-            try:
-                item = self.queue_in.get(timeout=0.1)
-            except Empty:
-                if self.run_flag and self._spool_has_pending():
-                    self._try_replay_spool()
+        """One retry key per logical write, including a possible disk round trip."""
+        while self.run_flag or not self.queue_in.empty() or self._pending_write:
+            if self._pending_write is None:
+                try:
+                    entry = self.queue_in.get(timeout=0.1)
+                except Empty:
+                    if self.run_flag and self._spool_has_pending():
+                        self._try_replay_spool()
+                    continue
+                pending = PendingWrite(entry, str(uuid.uuid4()))
+            else:
+                pending, self._pending_write = self._pending_write, None
+            # A later UPDATE must not overtake an INSERT still on disk.
+            spilling = self._spill_on_stop and self.storage_backend == "postgres"
+            if not spilling and self._spool_has_pending():
+                self._try_replay_spool()
+                spilling = self._spool_has_pending()
+            if spilling:
+                if not self._spool_taken_queue_item(pending) and not self.run_flag:
+                    return
                 continue
-            if self._spill_on_stop and self.storage_backend == "postgres":
-                self._spool_taken_queue_item(item)
-                continue
+            self._operation_id = pending.operation_id
+            self._media_failed = False
             _, error = self.error_handler.execute_with_retry(
-                lambda: self._process_queue_item(item),
+                lambda: self._process_queue_item(pending.item),
                 max_retries=3,
                 initial_delay=0.1,
                 max_delay=0.5,
             )
+            self._operation_id = None
             if error is not None:
                 self._record_failure('queued write', error, category='terminal_write')
-                # Spool only connection-class failures: the write may not have
-                # committed. Post-commit failures (e.g. image save after a
-                # committed INSERT) must never replay - the replay would
-                # execute the INSERT a second time.
-                if type(error).__name__ in ("OperationalError", "InterfaceError", "ConnectionError"):
-                    self._consecutive_write_failures += 1
-                    record = self._queue_item_spool_record(item)
-                    spool = self._ensure_spool()
-                    if record is not None and spool is not None and spool.append(record):
-                        self._spooled_items += 1
-                    elif spool is not None and spool.last_reject == "io":
-                        try:
-                            self.queue_in.put_nowait(item)
-                        except Exception:
-                            pass
-                else:
-                    self.logger.error(
-                        "Database adapter '%s' dropped an item after a non-connection "
-                        "failure (not replayable): %s",
-                        self.event_name,
-                        error,
-                    )
-            else:
-                self.processed_items += 1
-                if self._consecutive_write_failures or self._spool_has_pending():
-                    self._try_replay_spool()
-                    if not self._spool_has_pending():
-                        self._consecutive_write_failures = 0
+                if isinstance(error, (psycopg2.OperationalError, psycopg2.InterfaceError,
+                                      ConnectionError)):
+                    if not self._spool_taken_queue_item(pending) and not self.run_flag:
+                        return
+                continue
+            self.processed_items += 1
+            self._acknowledge(pending.operation_id)
 
     def _try_replay_spool(self) -> None:
         spool = self._ensure_spool()
         if spool is None:
             return
-        try:
-            pending = spool.pending_count()
-        except Exception:
+        if time.monotonic() < self._next_replay or not spool.has_pending():
             return
-        if not pending:
-            return
-        replayed = spool.replay(self._replay_spool_item)
+        replayed = spool.replay(self._replay_spool_item,
+                                on_ack=lambda record: self._acknowledge(record["operation_id"]))
+        self._next_replay = 0 if replayed else time.monotonic() + 1.0
         if replayed:
             self._replayed_items += replayed
             self.processed_items += replayed
@@ -438,55 +492,53 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         if spool is None:
             return False
         try:
-            return spool.pending_count() > 0
+            return spool.has_pending()
         except Exception:
             return False
 
-    def _replay_spool_item(self, item: Any) -> None:
-        if isinstance(item, dict) and item.get("kind") == "deferred":
-            event = self._event_from_spool_record(item)
-            if item.get("op") == "insert":
-                self._insert_impl(event)
-            else:
-                self._update_impl(event)
-            return
-        if isinstance(item, dict) and item.get("kind") == "sql":
-            self._process_queue_item(self._queue_item_from_spool_record(item))
-            return
-        raise ValueError("unsupported spool record")
+    def _replay_spool_item(self, record):
+        if record.get("v", 1) not in (1, 2):
+            raise ValueError("unsupported spool version")
+        if record.get("kind") == "deferred":
+            event = self._event_from_spool_record(record)
+            item = self._prepare_deferred(record["op"], event)
+        elif record.get("kind") == "sql":
+            item = self._queue_item_from_spool_record(record)
+        else:
+            raise ValueError("unsupported spool record")
+        if item is None:
+            raise ValueError("deferred operation did not produce SQL")
+        self._operation_id = str(uuid.UUID(str(record.get("operation_id"))))
+        self._media_failed = False
+        try:
+            self._process_queue_item(item)
+            # Keep the original attachments if post-commit image persistence
+            # failed. The receipt allows another try without re-running SQL.
+            return not self._media_failed
+        finally:
+            self._operation_id = None
 
-    def _deferred_spool_record(self, operation: str, event: Any) -> Optional[dict[str, Any]]:
-        fields, images = self._spool_event_payload(event)
-        return {
-            "v": 1,
-            "kind": "deferred",
-            "adapter": self.event_name,
-            "op": operation,
-            "event_type": "dict" if isinstance(event, dict) else type(event).__name__,
-            "fields": fields,
-            "images": images,
-        }
+    def _prepare_deferred(self, operation, event):
+        raise ValueError("adapter does not implement synchronous replay")
 
-    def _spool_event_payload(self, event: Any) -> tuple[dict[str, Any], dict[str, str]]:
+    def _deferred_spool_record(self, operation: str, event: Any):
+        record = SpoolRecord(kind="deferred", adapter=self.event_name, op=operation,
+                             event_type="dict" if isinstance(event, dict) else type(event).__name__,
+                             fields={}, images={})
         if isinstance(event, dict):
-            return self._json_ready(event), {}
-        fields: dict[str, Any] = {}
-        images: dict[str, str] = {}
+            record["fields"] = self._json_ready(event)
+            return record
         for name, value in vars(event).items():
             image = self._ndarray_of(value)
             if image is not None:
-                stored = self._write_spool_jpeg(name, image)
-                if stored:
-                    images[name] = stored
+                record["images"][name] = record.add_image(image)
                 continue
             encoded = self._encode_spool_object(value)
             if encoded is not None:
-                fields[name] = encoded
-                continue
-            if not _spool_value_supported(value):
-                continue
-            fields[name] = self._json_ready(value)
-        return fields, images
+                record["fields"][name] = encoded
+            elif _spool_value_supported(value):
+                record["fields"][name] = self._json_ready(value)
+        return record
 
     def _ndarray_of(self, value: Any):
         image = getattr(value, "image", None)
@@ -495,24 +547,6 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         if hasattr(value, "shape") and hasattr(value, "dtype"):
             return value
         return None
-
-    def _write_spool_jpeg(self, name: str, image: Any) -> Optional[str]:
-        spool = self._ensure_spool()
-        if spool is None:
-            return None
-        try:
-            import cv2
-        except Exception:
-            return None
-        ok, encoded = cv2.imencode(".jpg", image)
-        if not ok:
-            return None
-        blob_dir = spool.root / "blobs"
-        blob_dir.mkdir(parents=True, exist_ok=True)
-        filename = f"{time.time_ns()}-{name}.jpg"
-        path = blob_dir / filename
-        path.write_bytes(encoded.tobytes())
-        return f"blobs/{filename}"
 
     def _encode_spool_object(self, value: Any) -> Optional[dict[str, Any]]:
         from evileye.events_detectors.zone import Zone
@@ -540,14 +574,19 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             return {"__date": value.isoformat()}
         adapted = getattr(value, "adapted", None)
         if adapted is not None and adapted is not value:
-            return self._json_ready(adapted)
+            return {"__pg_json": self._json_ready(adapted)}
+        if hasattr(value, "tolist"):
+            return self._json_ready(value.tolist())
         if isinstance(value, dict):
             return {str(key): self._json_ready(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [self._json_ready(item) for item in value]
-        return None
+        raise TypeError(f"unsupported SQL parameter: {type(value).__name__}")
 
     def _restore_json(self, value: Any) -> Any:
+        if isinstance(value, dict) and set(value) == {"__pg_json"}:
+            from psycopg2.extras import Json
+            return Json(self._restore_json(value["__pg_json"]))
         if isinstance(value, dict) and set(value) == {"__zone"}:
             from evileye.events_detectors.zone import Zone
 
@@ -591,92 +630,66 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         spool = self._ensure_spool()
         if spool is None:
             return None
-        path = spool.root / relative
-        try:
-            import cv2
-        except Exception:
-            return None
+        import cv2
+        path = spool.blob_path(relative)
         image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise OSError("unavailable spool attachment")
         return type("SpoolFrame", (), {"image": image})()
 
-    def _sql_text(self, query: Any) -> Optional[str]:
-        if isinstance(query, str):
-            return query
-        pool = getattr(self.db_controller, "conn_pool", None)
-        if pool is not None and hasattr(query, "as_string"):
-            connection = pool.getconn()
-            try:
-                return query.as_string(connection)
-            except Exception:
-                pass
-            finally:
-                try:
-                    pool.putconn(connection)
-                except Exception:
-                    pass
-        return _render_sql(query)
-
-    def _spool_taken_queue_item(self, item: Any) -> bool:
-        """Persist one dequeued item without touching PostgreSQL."""
-        record = self._queue_item_spool_record(item)
-        spool = self._ensure_spool()
-        if record is not None and spool is not None and spool.append(record):
-            self._spooled_items += 1
-            return True
+    def _spool_taken_queue_item(self, pending: PendingWrite) -> bool:
+        """Keep at most one item in flight while storage is unavailable."""
+        try:
+            record = self._queue_item_spool_record(pending.item)
+            spool = self._ensure_spool()
+            if record is not None and spool is not None:
+                record["operation_id"] = pending.operation_id
+                if spool.append(record):
+                    self._spooled_items += 1
+                    return True
+        except Exception as exc:
+            self.logger.error("Failed to prepare queued item: %s", type(exc).__name__)
+        # Producers may already have filled the free queue slot. Own just one
+        # additional in-flight item and try the database again on the next pass.
+        self._pending_write = pending
         self._record_failure(
-            "spill queued item on stop",
-            RuntimeError("could not spool a queued database item during shutdown"),
+            "spill queued item", RuntimeError("queued write retained in memory, spool unavailable"),
             category="terminal_write",
         )
+        if self.run_flag:
+            time.sleep(0.5)
         return False
 
     def _drain_queue_to_spool(self) -> None:
-        """Move whatever is still queued onto pg_spool. The worker must be stopped."""
         while True:
-            try:
-                item = self.queue_in.get_nowait()
-            except Empty:
+            if self._pending_write is not None:
+                pending, self._pending_write = self._pending_write, None
+            else:
+                try:
+                    item = self.queue_in.get_nowait()
+                except Empty:
+                    return
+                pending = PendingWrite(item, str(uuid.uuid4()))
+            if not self._spool_taken_queue_item(pending):
                 return
-            self._spool_taken_queue_item(item)
 
     def _queue_item_spool_record(self, item: Any) -> Optional[dict[str, Any]]:
-        if not isinstance(item, tuple):
+        if not isinstance(item, tuple) or len(item) not in (2, 6, 7):
             return None
-        if len(item) == 6:
-            query_type, query, data, preview_path, frame_path, image = item
-            sql_text = self._sql_text(query)
-            if not sql_text:
-                return None
-            image_file = None
-            pixels = self._ndarray_of(image)
-            if pixels is not None:
-                image_file = self._write_spool_jpeg("frame", pixels)
-            return {
-                "v": 1,
-                "kind": "sql",
-                "adapter": self.event_name,
-                "shape": "event",
-                "query_type": str(query_type),
-                "sql": sql_text,
-                "params": self._redact_params(self._json_ready(list(data))),
-                "preview_path": preview_path,
-                "frame_path": frame_path,
-                "image_file": image_file,
-            }
-        if len(item) == 2:
-            query, data = item
-            sql_text = self._sql_text(query)
-            if not sql_text:
-                return None
-            return {
-                "v": 1,
-                "kind": "sql",
-                "adapter": self.event_name,
-                "shape": "simple",
-                "sql": sql_text,
-                "params": self._redact_params(self._json_ready(list(data))),
-            }
-        return None
+        query, data = item if len(item) == 2 else item[1:3]
+        sql_text = query if isinstance(query, str) else _render_sql(query)
+        if not sql_text:
+            return None
+        record = SpoolRecord(kind="sql", adapter=self.event_name, sql=sql_text,
+                             params=self._redact_params(self._json_ready(list(data))),
+                             shape="simple" if len(item) == 2 else "event")
+        if len(item) >= 6:
+            pixels = self._ndarray_of(item[5])
+            record.update(query_type=str(item[0]), preview_path=item[3], frame_path=item[4],
+                          image_file=record.add_image(pixels) if pixels is not None else None)
+        if len(item) == 7:
+            record["box"] = self._json_ready(item[6])
+        return record
 
     def _redact_params(self, params: Any) -> Any:
         if not isinstance(params, list):
@@ -692,13 +705,18 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
         return redacted
 
     def _queue_item_from_spool_record(self, record: dict[str, Any]):
+        if not record.get("sql") or record.get("shape") not in {"simple", "event"}:
+            raise ValueError("incomplete spool record")
         params = self._restore_json(record.get("params") or [])
         if record.get("shape") == "simple":
+            if record.get("v", 1) == 1 and self.event_name == "AlarmEvent" and len(params) > 7:
+                from psycopg2.extras import Json
+                params[7] = Json(params[7])
             return (record.get("sql"), params)
         image = None
         if record.get("image_file"):
             image = self._load_spool_image(str(record["image_file"]))
-        return (
+        item = (
             record.get("query_type"),
             record.get("sql"),
             params,
@@ -706,6 +724,9 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
             record.get("frame_path"),
             image,
         )
+        if "box" in record:
+            return (*item, self._restore_json(record["box"]))
+        return item
 
     @abstractmethod
     def _process_queue_item(self, item: Any) -> None:
@@ -718,4 +739,50 @@ class DatabaseAdapterBase(EvilEyeBase, ABC):
 
     @abstractmethod
     def _update_impl(self, data: Any) -> None:
+        pass
+
+class PreparedDatabaseAdapter(DatabaseAdapterBase):
+    """Build the same SQL tuple for live writes, offline writes and v1 replay."""
+
+    image_fields: dict[str, str] = {}
+
+    def _prepare_deferred(self, operation, event):
+        if operation == "insert":
+            return self._prepare_insert(event)
+        if operation == "update":
+            return self._prepare_update(event)
+        raise ValueError("unknown spool operation")
+
+    def _deferred_spool_record(self, operation, event):
+        return self._queue_item_spool_record(self._prepare_deferred(operation, event))
+
+    def _after_accept(self, operation, event):
+        field = self.image_fields.get(operation)
+        if field:
+            setattr(event, field, None)
+
+    def _submit(self, operation, event):
+        item = self._prepare_deferred(operation, event)
+        if item is None:
+            return
+        try:
+            self.queue_in.put(item, block=False)
+        except Full as exc:
+            error = RuntimeError(f"Database queue is full (maxsize={self.queue_maxsize})")
+            self._record_failure(f"enqueue {operation}", error, category="enqueue")
+            raise error from exc
+        self._after_accept(operation, event)
+
+    def _insert_impl(self, data):
+        self._submit("insert", data)
+
+    def _update_impl(self, data):
+        self._submit("update", data)
+
+    @abstractmethod
+    def _prepare_insert(self, event):
+        pass
+
+    @abstractmethod
+    def _prepare_update(self, event):
         pass

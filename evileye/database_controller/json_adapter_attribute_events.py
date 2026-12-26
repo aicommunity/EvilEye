@@ -2,8 +2,7 @@ import os
 from evileye.core.event_time import date_folder_from_ts, require_datetime
 from .db_adapter import DatabaseAdapterBase
 from .json_event_io import append_json_record
-from .event_image_paths import ensure_event_image_dirs, owner_from_event, write_owner_sidecar
-import cv2
+from .event_image_paths import event_image_dirs
 
 from .image_storage_service import ImageStorageService
 
@@ -37,7 +36,6 @@ class JsonAdapterAttributeEvents(DatabaseAdapterBase):
         self.event_name = 'AttributeEvent'
 
     def init_impl(self):
-        os.makedirs(self.base_dir, exist_ok=True)
         # Keep preview dimensions consistent with legacy JSON adapters (320x240)
         self._image_storage = ImageStorageService(self.image_dir, preview_width=320, preview_height=240, logger=None)
 
@@ -112,9 +110,8 @@ class JsonAdapterAttributeEvents(DatabaseAdapterBase):
                     f"JSON AttributeEvent saved: file={file_name} name={rec.get('event_name')} obj={rec.get('object_id')} ts={rec.get('ts')}")
             except Exception:
                 pass
-        except Exception as e:
-            # best-effort
-            pass
+        except Exception as exc:
+            self._record_failure("save attribute event", exc, category="terminal_write")
 
     def _save_images(self, day_dir: str, event, is_update: bool):
         try:
@@ -122,7 +119,7 @@ class JsonAdapterAttributeEvents(DatabaseAdapterBase):
             ts = require_datetime(event.get_time_finished() if is_update else event.timestamp)
             # Имя с новым форматом без подчеркиваний в дате
             ts_str = ts.strftime('%Y-%m-%d_%H-%M-%S-%f') if is_update else ts.strftime('%Y-%m-%d_%H-%M-%S.%f')
-            previews_dir, frames_dir = ensure_event_image_dirs(day_dir, is_lost=is_update)
+            previews_dir, frames_dir = event_image_dirs(day_dir, is_lost=is_update)
 
             image_wrap = getattr(event, 'img_finished', None) if is_update else getattr(event, 'img_found', None)
             if image_wrap is None or not hasattr(image_wrap, 'image'):
@@ -137,16 +134,7 @@ class JsonAdapterAttributeEvents(DatabaseAdapterBase):
             frame_rel = os.path.relpath(frame_abs, self.image_dir)
 
             # Centralized save (creates dirs)
-            if getattr(self, "_image_storage", None):
-                self._image_storage.save_image_simple(preview_rel, frame_rel, image_wrap)
-            else:
-                preview = ImageStorageService.resize_preserving_aspect(image_wrap.image.copy(), 320, 240)
-                cv2.imwrite(preview_abs, preview)
-                cv2.imwrite(frame_abs, image_wrap.image)
-            owner = owner_from_event(event)
-            write_owner_sidecar(preview_abs, owner)
-            write_owner_sidecar(frame_abs, owner)
-            # Пути относительно image_dir
-            return preview_rel, frame_rel
-        except Exception:
-            return '', ''
+            return self._save_json_images(event, image_wrap, preview_rel, frame_rel)
+        except Exception as exc:
+            self._record_failure("save attribute images", exc, category="terminal_write")
+            return "", ""

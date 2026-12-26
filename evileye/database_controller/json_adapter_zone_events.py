@@ -1,8 +1,7 @@
 import os
 from evileye.core.event_time import date_folder_from_ts, require_datetime
 from .json_event_io import append_json_record
-from .event_image_paths import ensure_event_image_dirs, owner_from_event, write_owner_sidecar
-import cv2
+from .event_image_paths import event_image_dirs, owner_from_event
 from .db_adapter import DatabaseAdapterBase
 from .image_storage_service import ImageStorageService
 
@@ -31,7 +30,6 @@ class JsonAdapterZoneEvents(DatabaseAdapterBase):
         self.table_name = 'zone_events_json'
 
     def init_impl(self):
-        os.makedirs(self.base_dir, exist_ok=True)
         # Keep preview dimensions consistent with legacy JSON adapters (320x240)
         self._image_storage = ImageStorageService(self.image_dir, preview_width=320, preview_height=240, logger=None)
 
@@ -96,7 +94,7 @@ class JsonAdapterZoneEvents(DatabaseAdapterBase):
         # Новые каталоги: Events/.../Images/FoundFrames/FoundPreviews/LostFrames/LostPreviews
         ts = require_datetime(event.time_left if is_update else event.time_entered)
         ts_str = ts.strftime('%Y-%m-%d_%H-%M-%S-%f') if is_update else ts.strftime('%Y-%m-%d_%H-%M-%S.%f')
-        previews_dir, frames_dir = ensure_event_image_dirs(day_dir, is_lost=is_update)
+        previews_dir, frames_dir = event_image_dirs(day_dir, is_lost=is_update)
 
         image = event.img_left if is_update else event.img_entered
         if image is None or not hasattr(image, 'image'):
@@ -110,13 +108,4 @@ class JsonAdapterZoneEvents(DatabaseAdapterBase):
         preview_rel = os.path.relpath(preview_abs, self.image_dir)
         frame_rel = os.path.relpath(frame_abs, self.image_dir)
 
-        if getattr(self, "_image_storage", None):
-            self._image_storage.save_image_simple(preview_rel, frame_rel, image)
-        else:
-            preview = ImageStorageService.resize_preserving_aspect(image.image.copy(), 320, 240)
-            cv2.imwrite(preview_abs, preview)
-            cv2.imwrite(frame_abs, image.image)
-        owner = owner_from_event(event)
-        write_owner_sidecar(preview_abs, owner)
-        write_owner_sidecar(frame_abs, owner)
-        return preview_rel, frame_rel
+        return self._save_json_images(event, image, preview_rel, frame_rel)

@@ -18,7 +18,7 @@ def register_builtins() -> None:
     import evileye.capture  # noqa: F401
     import evileye.attributes_detection  # noqa: F401
     import evileye.object_multi_camera_tracker  # noqa: F401
-    import evileye.object_tracker  # noqa: F401
+    import evileye.object_tracker.object_tracking_botsort  # noqa: F401
     import evileye.preprocessing  # noqa: F401
     from evileye.object_detector import register_builtin_modules
     from evileye.events_detectors.event_registry import register_builtins as register_event_builtins

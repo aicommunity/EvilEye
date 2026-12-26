@@ -6,27 +6,28 @@
 """
 
 import json
+from datetime import datetime
 from typing import Dict, Any
 
 try:
     from PyQt6.QtWidgets import (
-        QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit,
+        QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit, QWidget, QFileDialog,
         QGroupBox, QFormLayout, QCheckBox, QMessageBox, QSplitter,
         QTreeWidget, QTreeWidgetItem, QHeaderView, QScrollArea, QTabWidget,
         QListWidget, QListWidgetItem, QComboBox, QSpinBox
     )
-    from PyQt6.QtCore import Qt, pyqtSignal, QTimer
+    from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QSaveFile, QIODevice
     from PyQt6.QtGui import QFont, QColor, QPalette, QTextCharFormat, QSyntaxHighlighter
 
     pyqt_version = 6
 except ImportError:
     from PyQt5.QtWidgets import (
-        QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit,
+        QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTextEdit, QWidget, QFileDialog,
         QGroupBox, QFormLayout, QCheckBox, QMessageBox, QSplitter,
         QTreeWidget, QTreeWidgetItem, QHeaderView, QScrollArea, QTabWidget,
         QListWidget, QListWidgetItem, QComboBox, QSpinBox
     )
-    from PyQt5.QtCore import Qt, pyqtSignal, QTimer
+    from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QSaveFile, QIODevice
     from PyQt5.QtGui import QFont, QColor, QPalette, QTextCharFormat, QSyntaxHighlighter
 
     pyqt_version = 5
@@ -323,7 +324,7 @@ class ConfigCompareDialog(QDialog):
         self._compare_configs(self.config1, self.config2, "")
 
         # Обновляем статистику
-        total_diffs = len(self.differences)
+        total_diffs = sum(d['type'] != 'identical' for d in self.differences)
         added = len([d for d in self.differences if d['type'] == 'added'])
         removed = len([d for d in self.differences if d['type'] == 'removed'])
         modified = len([d for d in self.differences if d['type'] == 'modified'])
@@ -398,7 +399,7 @@ class ConfigCompareDialog(QDialog):
 
         else:
             # Примитивные типы
-            if config1 == config2:
+            if type(config1) is type(config2) and config1 == config2:
                 self.differences.append({
                     'path': path_prefix,
                     'type': 'identical',
@@ -580,9 +581,9 @@ class ConfigCompareDialog(QDialog):
             report = {
                 'config1_name': self.config1_name,
                 'config2_name': self.config2_name,
-                'timestamp': json.dumps(datetime.now(), default=str),
+                'timestamp': datetime.now().isoformat(),
                 'statistics': {
-                    'total_differences': len(self.differences),
+                    'total_differences': sum(d['type'] != 'identical' for d in self.differences),
                     'added': len([d for d in self.differences if d['type'] == 'added']),
                     'removed': len([d for d in self.differences if d['type'] == 'removed']),
                     'modified': len([d for d in self.differences if d['type'] == 'modified']),
@@ -591,7 +592,17 @@ class ConfigCompareDialog(QDialog):
                 'differences': self.differences
             }
 
-            # Здесь должна быть логика сохранения файла
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Сохранить сравнение", "config-comparison.json", "JSON (*.json)"
+            )
+            if not path:
+                return
+            payload = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+            output = QSaveFile(path)
+            if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise OSError(output.errorString())
+            if output.write(payload) != len(payload) or not output.commit():
+                raise OSError(output.errorString())
             QMessageBox.information(
                 self,
                 "Экспорт завершен",

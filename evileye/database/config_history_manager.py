@@ -5,15 +5,19 @@ ConfigHistoryManager - обертка над существующим DatabaseCo
 для предоставления удобного API для работы с историей конфигураций.
 """
 
+from __future__ import annotations
+
 import json
 import os
-import shutil
 from datetime import datetime
-from typing import List, Dict, Optional, Any
+from typing import TYPE_CHECKING, List, Dict, Optional, Any
 from pathlib import Path
 
 from ..core.logger import get_module_logger
-from ..database_controller.database_controller_pg import DatabaseControllerPg
+from .config_restore import ConfigRevisionConflict, decode_configuration, save_configuration
+
+if TYPE_CHECKING:
+    from ..database_controller.database_controller_pg import DatabaseControllerPg
 
 
 class ConfigHistoryManager:
@@ -41,16 +45,6 @@ class ConfigHistoryManager:
             raise RuntimeError("database query failed")
         return records
 
-        # Проверяем подключение к базе данных
-        if not self.db_controller.is_connected():
-            self.logger.warning("DatabaseController is not connected. Attempting to connect.")
-            self.db_controller.connect()
-
-        if not self.db_controller.is_connected():
-            raise ConnectionError("Failed to connect to the database.")
-
-        self.logger.info("ConfigHistoryManager initialized with connected DatabaseController.")
-
     def _ensure_connected(self):
         """Проверяет подключение к базе данных и переподключается при необходимости."""
         if not self.db_controller.is_connected():
@@ -58,6 +52,14 @@ class ConfigHistoryManager:
             self.db_controller.connect()
             if not self.db_controller.is_connected():
                 raise ConnectionError("Failed to reconnect to the database.")
+
+    def _history_payload(self, job_id: int, value: Any) -> dict | None:
+        try:
+            return decode_configuration(value)
+        except ValueError:
+            # One damaged legacy entry must not hide the rest of the journal.
+            self.logger.warning("Invalid configuration payload for job %s", job_id)
+            return None
 
     def get_config_history(self,
                            start_date: Optional[datetime] = None,
@@ -131,7 +133,7 @@ class ConfigHistoryManager:
                     'creation_time': creation_time,
                     'finish_time': finish_time,
                     'status': status,
-                    'configuration_info': config_info if config_info else None
+                    'configuration_info': self._history_payload(job_id, config_info)
                 })
 
             self.logger.info(f"Retrieved {len(result)} configuration history records")
@@ -197,7 +199,7 @@ class ConfigHistoryManager:
                     'finish_time': finish_time,
                     'status': status,
                     'usage_count': usage_count,
-                    'configuration_info': config_info if config_info else None
+                    'configuration_info': self._history_payload(job_id, config_info)
                 })
 
             self.logger.info(f"Retrieved {len(result)} unique configurations")
@@ -256,7 +258,7 @@ class ConfigHistoryManager:
                 'creation_time': creation_time,
                 'finish_time': finish_time,
                 'status': status,
-                'configuration_info': json.loads(config_info) if config_info else None
+                'configuration_info': decode_configuration(config_info)
             }
 
             self.logger.info(f"Retrieved configuration for job_id: {job_id}")
@@ -266,7 +268,7 @@ class ConfigHistoryManager:
             raise
         except Exception as e:
             self.logger.error(f"Error retrieving config for job_id {job_id}: {e}")
-            return None
+            raise ValueError(f"Некорректная конфигурация задания {job_id}") from e
 
     def compare_configurations(self, job_id1: int, job_id2: int) -> Dict[str, Any]:
         """
@@ -314,7 +316,10 @@ class ConfigHistoryManager:
             self.logger.error(f"Error comparing configurations {job_id1} and {job_id2}: {e}")
             return {'error': str(e)}
 
-    def restore_configuration(self, job_id: int, target_path: str, create_backup: bool = True) -> Dict[str, Any]:
+    def restore_configuration(
+        self, job_id: int, target_path: str, create_backup: bool = True, *,
+        expected_revision: str | None = None, expected_configuration: dict | None = None,
+    ) -> Dict[str, Any]:
         """
         Восстановить конфигурацию из истории.
         
@@ -341,32 +346,26 @@ class ConfigHistoryManager:
                     'error': 'No configuration data found'
                 }
 
-            target_path = Path(target_path)
-
-            # Создаем резервную копию, если файл существует
-            backup_path = None
-            if create_backup and target_path.exists():
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                backup_path = target_path.with_suffix(f"{target_path.suffix}.backup.{timestamp}")
-                shutil.copy2(target_path, backup_path)
-                self.logger.info(f"Created backup: {backup_path}")
-
-            # Записываем восстановленную конфигурацию
-            with open(target_path, 'w', encoding='utf-8') as f:
-                json.dump(config_info, f, indent=4, ensure_ascii=False)
+            if expected_configuration is not None and self._find_json_differences(config_info, expected_configuration):
+                raise ConfigRevisionConflict("Версия в истории изменилась после предпросмотра")
+            saved = save_configuration(
+                Path(target_path), config_info, create_backup=create_backup,
+                expected_revision=expected_revision,
+            )
 
             result = {
                 'success': True,
                 'job_id': job_id,
-                'target_path': str(target_path),
-                'backup_path': str(backup_path) if backup_path else None,
-                'creation_time': config['creation_time'],
-                'status': config['status']
+                **saved,
+                'creation_time': config.get('creation_time'),
+                'status': config.get('status')
             }
 
             self.logger.info(f"Successfully restored configuration from job_id {job_id} to {target_path}")
             return result
 
+        except ConfigRevisionConflict as exc:
+            return {"success": False, "reason": "revision_conflict", "error": str(exc)}
         except RuntimeError:
             raise
         except Exception as e:
@@ -501,235 +500,68 @@ class ConfigHistoryManager:
 
         return differences
 
+    def _project_rows(self, project_id: int | None = None) -> list[dict]:
+        self._ensure_connected()
+        # Row-to-JSON also works for the legacy two-column projects table.
+        query = """
+            SELECT p.project_id, to_jsonb(p)->>'project_name', to_jsonb(p)->>'project_description',
+                   COUNT(j.job_id), MIN(j.creation_time), MAX(j.creation_time),
+                   AVG(EXTRACT(EPOCH FROM (j.finish_time - j.creation_time))/3600)
+            FROM projects p LEFT JOIN jobs j ON j.project_id = p.project_id
+        """
+        params = ()
+        if project_id is not None:
+            query += " WHERE p.project_id = %s"
+            params = (project_id,)
+        query += " GROUP BY p.project_id ORDER BY p.project_id"
+        return [
+            {
+                "project_id": pid, "project_name": name or f"Project {pid}",
+                "project_description": description or "", "job_count": count,
+                "first_job": first, "last_job": last, "avg_duration_hours": float(avg or 0),
+            }
+            for pid, name, description, count, first, last, avg in self._query_rows(query, params)
+        ]
+
     def get_projects_list(self) -> List[Dict[str, Any]]:
-        """
-        Получить список всех проектов.
-        
-        Returns:
-            List[Dict]: Список проектов с информацией о каждом
-        """
-        try:
-            self._ensure_connected()
-
-            query = """
-                SELECT DISTINCT project_id, 
-                       COUNT(*) as job_count,
-                       MIN(creation_time) as first_job,
-                       MAX(creation_time) as last_job
-                FROM jobs 
-                WHERE project_id IS NOT NULL 
-                GROUP BY project_id
-                ORDER BY project_id
-            """
-
-            result = self._query_rows(query)
-
-            projects = []
-            for row in result:
-                project_id = row[0]
-                job_count = row[1]
-                first_job = row[2]
-                last_job = row[3]
-
-                # Получаем название проекта (если есть отдельная таблица projects)
-                project_name = f"Project {project_id}"
-                project_description = f"Project with {job_count} jobs"
-
-                projects.append({
-                    'project_id': project_id,
-                    'project_name': project_name,
-                    'project_description': project_description,
-                    'job_count': job_count,
-                    'first_job': first_job,
-                    'last_job': last_job
-                })
-
-            self.logger.info(f"Retrieved {len(projects)} projects")
-            return projects
-
-        except RuntimeError:
-            raise
-        except Exception as e:
-            self.logger.error(f"Error getting projects list: {e}")
-            # TD-AUD-D7: a failure must not masquerade as an empty list.
-            raise RuntimeError("projects list query failed") from e
-
-    def create_project(self, project_name: str, project_description: str = "") -> Dict[str, Any]:
-        """
-        Создать новый проект.
-        
-        Args:
-            project_name: Название проекта
-            project_description: Описание проекта
-            
-        Returns:
-            Dict: Результат операции
-        """
-        try:
-            self._ensure_connected()
-
-            # Генерируем новый project_id
-            query = "SELECT COALESCE(MAX(project_id), 0) + 1 FROM jobs"
-            result = self._query_rows(query)
-            new_project_id = result[0][0] if result else 1
-
-            # Если есть отдельная таблица projects, создаем запись там
-            # Пока что просто возвращаем новый ID
-            self.logger.info(f"Created new project: {project_name} (ID: {new_project_id})")
-
-            return {
-                'success': True,
-                'project_id': new_project_id,
-                'project_name': project_name,
-                'message': f"Project '{project_name}' created successfully"
-            }
-
-        except RuntimeError:
-            raise
-        except Exception as e:
-            self.logger.error(f"Error creating project: {e}")
-            return {
-                'success': False,
-                'error': str(e)
-            }
-
-    def update_project(self, project_id: int, project_name: str, project_description: str = "") -> Dict[str, Any]:
-        """
-        Обновить информацию о проекте.
-        
-        Args:
-            project_id: ID проекта
-            project_name: Новое название проекта
-            project_description: Новое описание проекта
-            
-        Returns:
-            Dict: Результат операции
-        """
-        try:
-            self._ensure_connected()
-
-            # Проверяем существование проекта
-            query = "SELECT COUNT(*) FROM jobs WHERE project_id = %s"
-            result = self._query_rows(query, (project_id,))
-            project_exists = result[0][0] > 0 if result else False
-
-            if not project_exists:
-                return {
-                    'success': False,
-                    'error': f"Project with ID {project_id} not found"
-                }
-
-            # Если есть отдельная таблица projects, обновляем там
-            # Пока что просто логируем
-            self.logger.info(f"Updated project {project_id}: {project_name}")
-
-            return {
-                'success': True,
-                'project_id': project_id,
-                'project_name': project_name,
-                'message': f"Project {project_id} updated successfully"
-            }
-
-        except RuntimeError:
-            raise
-        except Exception as e:
-            self.logger.error(f"Error updating project: {e}")
-            return {
-                'success': False,
-                'error': str(e)
-            }
-
-    def delete_project(self, project_id: int) -> Dict[str, Any]:
-        """
-        Удалить проект.
-        
-        Args:
-            project_id: ID проекта
-            
-        Returns:
-            Dict: Результат операции
-        """
-        try:
-            self._ensure_connected()
-
-            # Проверяем существование проекта
-            query = "SELECT COUNT(*) FROM jobs WHERE project_id = %s"
-            result = self._query_rows(query, (project_id,))
-            job_count = result[0][0] if result else 0
-
-            if job_count == 0:
-                return {
-                    'success': False,
-                    'error': f"Project with ID {project_id} not found"
-                }
-
-            # Обновляем все задачи проекта, устанавливая project_id = NULL
-            update_query = "UPDATE jobs SET project_id = NULL WHERE project_id = %s"
-            self._query_rows(update_query, (project_id,))
-
-            self.logger.info(f"Deleted project {project_id}, updated {job_count} jobs")
-
-            return {
-                'success': True,
-                'project_id': project_id,
-                'updated_jobs': job_count,
-                'message': f"Project {project_id} deleted, {job_count} jobs updated"
-            }
-
-        except RuntimeError:
-            raise
-        except Exception as e:
-            self.logger.error(f"Error deleting project: {e}")
-            return {
-                'success': False,
-                'error': str(e)
-            }
+        return self._project_rows()
 
     def get_project_info(self, project_id: int) -> Optional[Dict[str, Any]]:
-        """
-        Получить информацию о проекте.
-        
-        Args:
-            project_id: ID проекта
-            
-        Returns:
-            Dict: Информация о проекте или None
-        """
+        projects = self._project_rows(project_id)
+        return projects[0] if projects else None
+
+    def _change_project(self, action, *args) -> dict:
+        from .history_projects import project_transaction
+
         try:
             self._ensure_connected()
+            with project_transaction(self.db_controller) as cursor:
+                result = action(cursor, *args)
+            return {"success": True, **result}
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        except Exception:
+            self.logger.exception("Project transaction failed")
+            return {"success": False, "error": "База данных не подтвердила изменение проекта"}
 
-            query = """
-                SELECT project_id,
-                       COUNT(*) as job_count,
-                       MIN(creation_time) as first_job,
-                       MAX(creation_time) as last_job,
-                       AVG(EXTRACT(EPOCH FROM (finish_time - creation_time))/3600) as avg_duration_hours
-                FROM jobs 
-                WHERE project_id = %s
-                GROUP BY project_id
-            """
+    def create_project(self, project_name: str, project_description: str = "") -> Dict[str, Any]:
+        from .history_projects import save_project
 
-            result = self._query_rows(query, (project_id,))
+        return self._change_project(save_project, None, project_name, project_description)
 
-            if not result:
-                return None
+    def update_project(self, project_id: int, project_name: str, project_description: str = "") -> Dict[str, Any]:
+        from .history_projects import save_project
 
-            row = result[0]
-            return {
-                'project_id': row[0],
-                'project_name': f"Project {row[0]}",
-                'project_description': f"Project with {row[1]} jobs",
-                'job_count': row[1],
-                'first_job': row[2],
-                'last_job': row[3],
-                'avg_duration_hours': float(row[4]) if row[4] else 0
-            }
+        if type(project_id) is not int or project_id <= 0:
+            return {"success": False, "error": "Некорректный номер проекта"}
+        return self._change_project(save_project, project_id, project_name, project_description)
 
-        except RuntimeError:
-            raise
-        except Exception as e:
-            self.logger.error(f"Error getting project info: {e}")
-            return None
+    def delete_project(self, project_id: int) -> Dict[str, Any]:
+        from .history_projects import delete_empty_project
+
+        if type(project_id) is not int or project_id <= 0:
+            return {"success": False, "error": "Некорректный номер проекта"}
+        return self._change_project(delete_empty_project, project_id)
 
     def get_project_statistics(self, project_id: int, detailed: bool = False) -> Optional[Dict[str, Any]]:
         """

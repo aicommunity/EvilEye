@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 import asyncio
@@ -8,6 +8,7 @@ import os
 import time
 
 from evileye.core.logger import get_module_logger
+from evileye.database.config_restore import ConfigRevisionConflict
 from pathlib import Path
 
 from evileye.api.core.camera_access import (
@@ -20,6 +21,7 @@ from evileye.api.core.journal_service import (
     JournalPathForbidden,
     JournalPathNotFound,
     compare_config_history,
+    config_history_revision,
     load_config_history,
     load_events_grouped_page,
     load_events_page,
@@ -441,10 +443,27 @@ async def journal_config_history_compare(
     return await asyncio.to_thread(compare_config_history, a, b)
 
 
-@router.post("/config-history/{job_id}/restore")
-async def journal_config_history_restore(job_id: int, target_name: str = Query(...)) -> dict:
+@router.get("/config-history/revision")
+async def journal_config_history_revision(response: Response, target_name: str = Query(...)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
     try:
-        return await asyncio.to_thread(restore_config_history, job_id, target_name)
+        return await asyncio.to_thread(config_history_revision, target_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid target config name") from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Configs directory not found") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="Config revision unavailable") from exc
+
+
+@router.post("/config-history/{job_id}/restore")
+async def journal_config_history_restore(
+    job_id: int, target_name: str = Query(...), expected_revision: str | None = Query(None, max_length=64),
+) -> dict:
+    try:
+        return await asyncio.to_thread(restore_config_history, job_id, target_name, expected_revision)
+    except ConfigRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:

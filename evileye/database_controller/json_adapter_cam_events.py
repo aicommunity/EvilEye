@@ -28,7 +28,7 @@ class JsonAdapterCamEvents(DatabaseAdapterBase):
         self.table_name = 'camera_events_json'
 
     def init_impl(self):
-        os.makedirs(self.base_dir, exist_ok=True)
+        pass
 
     def start(self):
         with self._lifecycle_lock:

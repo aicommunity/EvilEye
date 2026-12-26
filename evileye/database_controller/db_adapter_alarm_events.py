@@ -2,17 +2,15 @@
 
 from __future__ import annotations
 
-from queue import Full
-
 from psycopg2 import sql
 from psycopg2.extras import Json
 
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from ..utils import threading_events
 from .constants import EventType
 
 
-class DatabaseAdapterAlarmEvents(DatabaseAdapterBase):
+class DatabaseAdapterAlarmEvents(PreparedDatabaseAdapter):
     def set_params_impl(self):
         super().set_params_impl()
         self.event_name = "AlarmEvent"
@@ -22,6 +20,9 @@ class DatabaseAdapterAlarmEvents(DatabaseAdapterBase):
             error = RuntimeError("Alarm database adapter worker is not running")
             self._record_failure('enqueue alarm', error, category='enqueue')
             raise error
+        super()._insert_impl(event)
+
+    def _prepare_insert(self, event):
         fields = [
             "event_id", "alarm_id", "time_stamp", "alarm_type", "severity",
             "source_id", "source_name", "details", "project_id", "job_id",
@@ -43,20 +44,13 @@ class DatabaseAdapterAlarmEvents(DatabaseAdapterBase):
             sql.SQL(", ").join(map(sql.Identifier, fields)),
             sql.SQL(", ").join(sql.Placeholder() * len(fields)),
         )
-        try:
-            self.queue_in.put_nowait((query, values))
-        except Full as exc:
-            error = RuntimeError(
-                f"Alarm database queue is full (maxsize={self.queue_maxsize})"
-            )
-            self._record_failure('enqueue alarm', error, category='enqueue')
-            raise error from exc
+        return query, values
 
-    def _update_impl(self, event):
+    def _prepare_update(self, event):
         return None
 
     def _process_queue_item(self, item):
         query, values = item
-        self.db_controller.query_once(query, values)
+        self._checked_write(query, values)
         threading_events.notify(EventType.NEW_EVENT)
 

@@ -16,7 +16,7 @@ try:
     from PyQt6.QtCore import pyqtSignal, pyqtSlot, Qt
     from PyQt6.QtSql import QSqlDatabase
     from PyQt6.QtWidgets import (
-        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QLineEdit, QScrollArea, QMessageBox,
+        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QLineEdit, QScrollArea, QMessageBox, QInputDialog,
         QSizePolicy, QToolBar, QComboBox, QFormLayout, QSpacerItem, QTextEdit,
         QMenu, QMainWindow, QApplication, QCheckBox, QPushButton, QTabWidget, QDialog
     )
@@ -29,7 +29,7 @@ except ImportError:
     from PyQt5.QtCore import pyqtSignal, pyqtSlot, Qt
     from PyQt5.QtSql import QSqlDatabase
     from PyQt5.QtWidgets import (
-        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QLineEdit, QScrollArea, QMessageBox,
+        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QLineEdit, QScrollArea, QMessageBox, QInputDialog,
         QSizePolicy, QToolBar, QComboBox, QFormLayout, QSpacerItem, QTextEdit,
         QMenu, QMainWindow, QApplication, QCheckBox, QPushButton, QTabWidget, QDialog
     )
@@ -87,8 +87,11 @@ class ConfigurerMainWindow(QDialog):
         self.has_unsaved_changes = False
         self.config_history_manager = None
 
-        self.is_db_connected = False
-        self.db_controller = None  # Инициализация для избежания hasattr проверок
+        self.db_controller = (
+            getattr(getattr(parent, "db_journal_win", None), "db_controller", None)
+            or getattr(getattr(parent, "controller", None), "db_controller", None)
+        )
+        self.is_db_connected = bool(self.db_controller and self.db_controller.is_connected())
 
         file_path = self.config_file_name  # 'configurer/initial_config.json'
         full_path = os.path.join(utils.get_project_root(), file_path)
@@ -145,13 +148,14 @@ class ConfigurerMainWindow(QDialog):
                                                                                                       "admin_password"])
 
         self.params = config_params
-        self.default_src_params = self.params['sources'][0]
-        self.default_det_params = self.params['detectors'][0]
-        self.default_track_params = self.params['trackers'][0]
-        self.default_vis_params = self.params['visualizer']
+        pipeline = self.params.get("pipeline", self.params)
+        self.default_src_params = (pipeline.get("sources") or [{}])[0]
+        self.default_det_params = (pipeline.get("detectors") or [{}])[0]
+        self.default_track_params = (pipeline.get("trackers") or [{}])[0]
+        self.default_vis_params = self.params.get("visualizer", {})
         self.default_db_params = self.database_config['database']
-        self.default_events_params = self.params['events_detectors']
-        self.default_handler_params = self.params['objects_handler']
+        self.default_events_params = self.params.get("events_detectors", {})
+        self.default_handler_params = self.params.get("objects_handler", {})
         self.config_result = copy.deepcopy(config_params)
 
         self.src_hist_clicked = False
@@ -218,9 +222,10 @@ class ConfigurerMainWindow(QDialog):
     def _setup_tabs(self):
         self.tabs = QTabWidget()
         self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.tabs.addTab(src_tab.SourcesTab(self.params['sources'], self.credentials, parent=self), 'Sources')
-        self.tabs.addTab(detector_tab.DetectorTab(self.params['detectors']), 'Detectors')
-        self.tabs.addTab(tracker_tab.TrackerTab(self.params['trackers']), 'Trackers')
+        pipeline = self.params.get("pipeline", self.params)
+        self.tabs.addTab(src_tab.SourcesTab(pipeline.get("sources", []), self.credentials, parent=self), 'Sources')
+        self.tabs.addTab(detector_tab.DetectorTab(pipeline.get("detectors", [])), 'Detectors')
+        self.tabs.addTab(tracker_tab.TrackerTab(pipeline.get("trackers", [])), 'Trackers')
         self.tabs.addTab(handler_tab.HandlerTab(self.params, self.database_config), 'Objects handler')
         self.tabs.addTab(database_tab.DatabaseTab(self.params, self.database_config), 'Database')
         self.tabs.addTab(visualizer_tab.VisualizerTab(self.params), 'Visualizer')
@@ -255,7 +260,7 @@ class ConfigurerMainWindow(QDialog):
         self.run_btn = QPushButton('Run', self)
 
         # Подключаем сигналы
-        self.open_history_btn.clicked.connect(self._open_history)
+        self.open_history_btn.clicked.connect(self._check_db_connection)
         self.load_from_history_btn.clicked.connect(self._load_from_history)
         self.save_btn.clicked.connect(self._save_config)
         self.save_as_btn.clicked.connect(self._save_config_as)
@@ -330,17 +335,13 @@ class ConfigurerMainWindow(QDialog):
     @pyqtSlot()
     def _check_db_connection(self):
         sender = self.sender()
-        if isinstance(sender, QAction):
+        if isinstance(sender, QAction) or sender is self.open_history_btn:
             self.jobs_hist_clicked = True
             self.src_hist_clicked = False
-            if self.is_db_connected:
-                self._open_history()
-            else:
-                self._connect_to_db()
-                # if self.db_window.isVisible():
-                #     self.db_window.setVisible(False)
-                # else:
-                #     self.db_window.setVisible(True)
+            if not self.db_controller:
+                QMessageBox.warning(self, "История", "Сначала подключите журнал к базе данных.")
+                return
+            self._open_history()
         else:
             self.src_hist_clicked = True
             self.jobs_hist_clicked = False
@@ -358,6 +359,7 @@ class ConfigurerMainWindow(QDialog):
         if self.jobs_hist_clicked:
             if not self.jobs_history:
                 self.jobs_history = JobsHistory()
+                self.jobs_history.config_path = str(Path(utils.get_project_root()) / self.config_file_name)
                 self.jobs_history.setVisible(False)
 
                 # Интегрируем с ConfigHistoryManager, если доступен
@@ -408,14 +410,16 @@ class ConfigurerMainWindow(QDialog):
                 return
 
             # Создаем диалог выбора конфигурации
-            from ...dialogs import ConfigRestoreDialog
+            from ..dialogs import ConfigRestoreDialog
 
-            # Показываем диалог для выбора конфигурации
-            # Используем первую конфигурацию как пример
-            selected_config = unique_configs[0]
+            labels = [f"Задание {row['job_id']} ({row['creation_time']})" for row in unique_configs]
+            label, ok = QInputDialog.getItem(self, "История", "Версия", labels, 0, False)
+            if not ok:
+                return
+            selected_config = unique_configs[labels.index(label)]
 
             # Создаем диалог восстановления
-            dialog = ConfigRestoreDialog(selected_config, self)
+            dialog = ConfigRestoreDialog(selected_config, self._get_current_config(), self)
             dialog.config_restored.connect(self._on_config_loaded_from_history)
             dialog.exec()
 
@@ -456,7 +460,7 @@ class ConfigurerMainWindow(QDialog):
             )
 
             # Отмечаем, что есть несохраненные изменения
-            self.has_unsaved_changes = True
+            self._has_unsaved_changes = self.has_unsaved_changes = True
             self._update_window_title()
 
         except Exception as e:
@@ -468,35 +472,19 @@ class ConfigurerMainWindow(QDialog):
             )
 
     def _load_configuration_data(self, config_data: dict):
-        """Загрузить данные конфигурации в вкладки"""
+        """Rebuild the editor off-screen so list-based tabs do not retain old rows."""
+        previous = self.params, self.config_result, self.tabs, self.tab_params
+        self.params = copy.deepcopy(config_data)
+        self.config_result = copy.deepcopy(config_data)
+        self.tab_params = {}
         try:
-            # Загружаем данные в соответствующие вкладки
-            if 'sources' in config_data:
-                self.tab_params['sources'].set_params(config_data['sources'])
-
-            if 'detectors' in config_data:
-                self.tab_params['detectors'].set_params(config_data['detectors'])
-
-            if 'trackers' in config_data:
-                self.tab_params['trackers'].set_params(config_data['trackers'])
-
-            if 'handlers' in config_data:
-                self.tab_params['handlers'].set_params(config_data['handlers'])
-
-            if 'visualizers' in config_data:
-                self.tab_params['visualizers'].set_params(config_data['visualizers'])
-
-            if 'events' in config_data:
-                self.tab_params['events'].set_params(config_data['events'])
-
-            if 'events_detectors' in config_data:
-                self.tab_params['events_detectors'].set_params(config_data['events_detectors'])
-
-            self.logger.info("Configuration data loaded into tabs")
-
-        except Exception as e:
-            self.logger.error(f"Error loading configuration data: {e}")
+            self._setup_tabs()
+        except Exception:
+            if self.tabs is not previous[2]:
+                self.tabs.deleteLater()
+            self.params, self.config_result, self.tabs, self.tab_params = previous
             raise
+        self.scroll_area.setWidget(self.tabs)
 
     def _process_params_strings(self):
         configs = []

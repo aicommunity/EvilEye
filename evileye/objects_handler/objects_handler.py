@@ -1,7 +1,6 @@
 import time
 import os
 import datetime
-import cv2
 from typing import TYPE_CHECKING, Optional, Union
 from ..core.base_class import EvilEyeBase
 from ..core.interfaces import IObjectHandler, IDatabaseAdapter
@@ -91,7 +90,10 @@ class ObjectsHandler(EvilEyeBase):
 
         # Initialize labeling manager
         base_dir = self.db_params.get('image_dir', 'EvilEyeData') if self.db_params else 'EvilEyeData'
-        self.labeling_manager = LabelingManager(base_dir=base_dir, cameras_params=self.cameras_params)
+        self.preview_write_failures = self.frame_write_failures = 0
+        # The object id allocator below already loads both journals.
+        self.labeling_manager = LabelingManager(base_dir=base_dir, cameras_params=self.cameras_params,
+                                                preload_data=False)
 
         # Initialize object_id counter from existing data
         self._init_object_id_counter()
@@ -300,7 +302,16 @@ class ObjectsHandler(EvilEyeBase):
                 queue_pressure = float(queue_size) / float(maxsize)
             except Exception:
                 queue_pressure = None
+        manager = getattr(self, "labeling_manager", None)
+        journal = manager.get_runtime_stats() if hasattr(manager, "get_runtime_stats") else {}
+        preview_failures = getattr(self, "preview_write_failures", 0)
+        frame_failures = getattr(self, "frame_write_failures", 0)
+        degraded = bool(journal.get("degraded") or preview_failures or frame_failures)
         return {
+            "labeling": journal,
+            "preview_write_failures": preview_failures,
+            "frame_write_failures": frame_failures,
+            "degraded": degraded,
             "active_objects": len(self.active_objs.objects),
             "lost_objects": len(self.lost_objs.objects),
             "queue_size": queue_size,
@@ -319,7 +330,7 @@ class ObjectsHandler(EvilEyeBase):
             "zone_sticky_decoded_bytes": sticky_decoded_bytes,
             "stale_source_ids": stale_sources,
             "source_stale_sec": self.source_stale_sec,
-            "alert": bool(stale_sources) or (
+            "alert": degraded or bool(stale_sources) or (
                 queue_pressure is not None and queue_pressure >= 0.9
             ),
         }
@@ -824,8 +835,9 @@ class ObjectsHandler(EvilEyeBase):
         except Exception:
             allow_save = True
 
+        preview_saved = frame_saved = False
         if allow_save and self.save_object_images:
-            self._save_object_images(active_obj, 'lost')
+            preview_saved, frame_saved = self._save_object_images(active_obj, 'lost')
 
         if allow_save and self.save_labeling_data:
             try:
@@ -836,7 +848,8 @@ class ObjectsHandler(EvilEyeBase):
                 image_width = last_image.width if last_image is not None and hasattr(last_image, 'width') else 1920
                 image_height = last_image.height if last_image is not None and hasattr(last_image, 'height') else 1080
                 object_data = self.labeling_manager.create_lost_object_data(
-                    active_obj, image_width, image_height, image_filename, preview_filename
+                    active_obj, image_width, image_height,
+                    image_filename if frame_saved else "", preview_filename if preview_saved else ""
                 )
                 self.labeling_manager.add_object_lost(object_data)
             except Exception as e:
@@ -1045,8 +1058,9 @@ class ObjectsHandler(EvilEyeBase):
                 except Exception:
                     allow_save = True
 
+                preview_saved = frame_saved = False
                 if allow_save and self.save_object_images:
-                    self._save_object_images(obj, 'detected')
+                    preview_saved, frame_saved = self._save_object_images(obj, 'detected')
 
                 if allow_save and self.save_labeling_data:
                     try:
@@ -1060,7 +1074,8 @@ class ObjectsHandler(EvilEyeBase):
                         image_height = obj.last_image.height if hasattr(obj.last_image, 'height') else 1080
 
                         object_data = self.labeling_manager.create_found_object_data(
-                            obj, image_width, image_height, image_filename, preview_filename
+                            obj, image_width, image_height,
+                            image_filename if frame_saved else "", preview_filename if preview_saved else ""
                         )
                         self.labeling_manager.add_object_found(object_data)
                     except Exception as e:
@@ -1205,18 +1220,13 @@ class ObjectsHandler(EvilEyeBase):
 
     def _save_object_images(self, obj, event_type):
         """Save both preview and frame images for an object"""
-        try:
-            if obj.last_image is None:
-                return
-
-            # Save preview image
-            self._save_image(obj.last_image, obj.track.bounding_box, 'preview', event_type, obj)
-
-            # Save frame image
-            self._save_image(obj.last_image, obj.track.bounding_box, 'frame', event_type, obj)
-
-        except Exception as e:
-            self.logger.error(f"Object images saving error: {e}")
+        if obj.last_image is None:
+            return False, False
+        preview = self._save_image(obj.last_image, obj.track.bounding_box, 'preview', event_type, obj)
+        frame = self._save_image(obj.last_image, obj.track.bounding_box, 'frame', event_type, obj)
+        self.preview_write_failures += int(preview is False)
+        self.frame_write_failures += int(frame is False)
+        return bool(preview), bool(frame)
 
     def _save_image(self, image, box, image_type, obj_event_type, obj):
         """Save image to file system independent of database - using same logic as database journal"""
@@ -1246,9 +1256,6 @@ class ObjectsHandler(EvilEyeBase):
 
             full_img_path = os.path.join(save_dir, img_path)
 
-            # Create directory if it doesn't exist
-            os.makedirs(os.path.dirname(full_img_path), exist_ok=True)
-
             # Save clean images without any debug overlays
             if image_type == 'preview':
                 preview_width = int(self.db_params.get('preview_width', 300))
@@ -1258,14 +1265,12 @@ class ObjectsHandler(EvilEyeBase):
                     preview_width,
                     preview_height,
                 )
-                saved = cv2.imwrite(full_img_path, preview)
+                saved = ImageStorageService.write_file(full_img_path, preview, self.logger)
             else:
                 # Save original frame without any graphical info
-                saved = cv2.imwrite(full_img_path, image.image)
+                saved = ImageStorageService.write_file(full_img_path, image.image, self.logger)
 
-            if not saved:
-                self.logger.error(f'ERROR: Failed to save image file {full_img_path}')
-            else:
+            if saved:
                 # Explicit ACL manifest for media_access (H4).
                 try:
                     source_name = ''
@@ -1280,9 +1285,10 @@ class ObjectsHandler(EvilEyeBase):
                 except Exception:
                     pass
 
+            return saved
         except Exception as e:
-            # Keep as error (should be rare after guards), but avoid cascading failures.
             self.logger.error(f"Image saving error: {e}")
+            return False
 
     def _get_img_path(self, image_type, obj_event_type, obj):
         # Use default image directory if database is not available
@@ -1311,18 +1317,6 @@ class ObjectsHandler(EvilEyeBase):
             tag = obj_event_type
             subdir = f"{tag}{'Previews' if image_type == 'preview' else 'Frames'}"
         obj_type_path = os.path.join(images_dir, subdir)
-        # obj_event_path = os.path.join(current_day_path, obj_event_type)
-        if not os.path.exists(detections_dir):
-            os.makedirs(detections_dir, exist_ok=True)
-        if not os.path.exists(current_day_path):
-            os.makedirs(current_day_path, exist_ok=True)
-        if not os.path.exists(images_dir):
-            os.makedirs(images_dir, exist_ok=True)
-        if not os.path.exists(obj_type_path):
-            os.makedirs(obj_type_path, exist_ok=True)
-        # if not os.path.exists(obj_event_path):
-        #     os.mkdir(obj_event_path)
-
         # Get source name for the object
         source_name = ''
         for camera in self.cameras_params:

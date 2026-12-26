@@ -15,7 +15,7 @@ try:
         QGroupBox, QFormLayout, QCheckBox, QMessageBox, QProgressBar,
         QSplitter, QTreeWidget, QTreeWidgetItem, QHeaderView, QScrollArea
     )
-    from PyQt6.QtCore import Qt, pyqtSignal, QThread, QTimer
+    from PyQt6.QtCore import Qt, pyqtSignal
     from PyQt6.QtGui import QFont, QColor, QPalette
 
     pyqt_version = 6
@@ -25,7 +25,7 @@ except ImportError:
         QGroupBox, QFormLayout, QCheckBox, QMessageBox, QProgressBar,
         QSplitter, QTreeWidget, QTreeWidgetItem, QHeaderView, QScrollArea
     )
-    from PyQt5.QtCore import Qt, pyqtSignal, QThread, QTimer
+    from PyQt5.QtCore import Qt, pyqtSignal
     from PyQt5.QtGui import QFont, QColor, QPalette
 
     pyqt_version = 5
@@ -33,65 +33,7 @@ except ImportError:
 from ...core.logger import get_module_logger
 
 
-class ConfigValidationThread(QThread):
-    """Поток для валидации конфигурации"""
-
-    validation_completed = pyqtSignal(bool, str)  # is_valid, message
-
-    def __init__(self, config: Dict[str, Any]):
-        super().__init__()
-        self.config = config
-        self.logger = get_module_logger("config_validation")
-
-    def run(self):
-        """Выполнить валидацию конфигурации"""
-        try:
-            # Базовая валидация структуры
-            required_sections = ['sources', 'detectors', 'trackers']
-            missing_sections = []
-
-            for section in required_sections:
-                if section not in self.config:
-                    missing_sections.append(section)
-
-            if missing_sections:
-                self.validation_completed.emit(False, f"Отсутствуют обязательные секции: {', '.join(missing_sections)}")
-                return
-
-            # Валидация источников
-            sources = self.config.get('sources', [])
-            if not sources:
-                self.validation_completed.emit(False, "Не указаны источники видео")
-                return
-
-            # Валидация детекторов
-            detectors = self.config.get('detectors', [])
-            if not detectors:
-                self.validation_completed.emit(False, "Не указаны детекторы")
-                return
-
-            # Валидация трекеров
-            trackers = self.config.get('trackers', [])
-            if not trackers:
-                self.validation_completed.emit(False, "Не указаны трекеры")
-                return
-
-            # Дополнительные проверки
-            for i, source in enumerate(sources):
-                if not source.get('source'):
-                    self.validation_completed.emit(False, f"Источник {i}: не указан путь к видео")
-                    return
-
-            for i, detector in enumerate(detectors):
-                if not detector.get('model'):
-                    self.validation_completed.emit(False, f"Детектор {i}: не указана модель")
-                    return
-
-            self.validation_completed.emit(True, "Конфигурация валидна")
-
-        except Exception as e:
-            self.logger.error(f"Ошибка валидации конфигурации: {str(e)}")
-            self.validation_completed.emit(False, f"Ошибка валидации: {str(e)}")
+from ...database.config_restore import decode_configuration, validate_restore
 
 
 class ConfigRestoreDialog(QDialog):
@@ -99,14 +41,16 @@ class ConfigRestoreDialog(QDialog):
 
     config_restored = pyqtSignal(dict)  # restored_config
 
-    def __init__(self, job_data: Dict[str, Any], current_config: Dict[str, Any], parent=None):
+    def __init__(self, job_data: Dict[str, Any], current_config: Dict[str, Any], parent=None,
+                 *, target_path=None, restore_file=None):
         super().__init__(parent)
         self.logger = get_module_logger("config_restore_dialog")
 
         self.job_data = job_data
         self.current_config = current_config
         self.config_to_restore = None
-        self.validation_thread = None
+        self.target_path = target_path
+        self.restore_file = restore_file
 
         self.setWindowTitle("Восстановление конфигурации")
         self.setModal(True)
@@ -234,24 +178,18 @@ class ConfigRestoreDialog(QDialog):
         """Добавить кнопки управления"""
         button_layout = QHBoxLayout()
 
-        # Кнопка создания backup
-        self.backup_btn = QPushButton("Создать backup текущей конфигурации")
-        self.backup_btn.clicked.connect(self._create_backup)
-        button_layout.addWidget(self.backup_btn)
-
+        if self.target_path:
+            note = QLabel(f"Файл — {self.target_path}\nПеред заменой будет создана резервная копия.")
+            note.setWordWrap(True)
+            button_layout.addWidget(note)
         button_layout.addStretch()
-
-        # Кнопки управления
-        self.restart_pipeline_btn = QCheckBox("Перезапустить pipeline после восстановления")
-        self.restart_pipeline_btn.setChecked(True)
-        button_layout.addWidget(self.restart_pipeline_btn)
 
         # Кнопки действий
         self.cancel_btn = QPushButton("Отмена")
         self.cancel_btn.clicked.connect(self.reject)
         button_layout.addWidget(self.cancel_btn)
 
-        self.restore_btn = QPushButton("Восстановить конфигурацию")
+        self.restore_btn = QPushButton("Восстановить конфигурацию" if self.target_path else "Загрузить в редактор")
         self.restore_btn.setStyleSheet("background-color: #28a745; color: white; font-weight: bold;")
         self.restore_btn.clicked.connect(self._restore_config)
         self.restore_btn.setEnabled(False)  # Будет включена после валидации
@@ -299,16 +237,7 @@ class ConfigRestoreDialog(QDialog):
         else:
             self.duration_label.setText("N/A")
 
-        # Загружаем конфигурацию
-        config_info = self.job_data.get('configuration_info', {})
-        if isinstance(config_info, str):
-            try:
-                self.config_to_restore = json.loads(config_info)
-            except json.JSONDecodeError as e:
-                self.logger.error(f"Ошибка парсинга конфигурации: {e}")
-                self.config_to_restore = {}
-        else:
-            self.config_to_restore = config_info
+        self.config_to_restore = decode_configuration(self.job_data.get('configuration_info'))
 
         # Заполняем детали конфигурации
         self._populate_config_details()
@@ -354,25 +283,19 @@ class ConfigRestoreDialog(QDialog):
         root.setExpanded(True)
 
     def _start_validation(self):
-        """Запустить валидацию конфигурации"""
-        if not self.config_to_restore:
-            self.validation_status.setText("Ошибка: конфигурация не найдена")
-            self.validation_status.setStyleSheet("color: red; font-weight: bold;")
-            return
-
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0)  # Неопределенный прогресс
-
-        self.validation_thread = ConfigValidationThread(self.config_to_restore)
-        self.validation_thread.validation_completed.connect(self._on_validation_completed)
-        self.validation_thread.start()
+        try:
+            validate_restore(self.config_to_restore)
+        except ValueError as exc:
+            self._on_validation_completed(False, str(exc))
+        else:
+            self._on_validation_completed(True, "")
 
     def _on_validation_completed(self, is_valid: bool, message: str):
         """Обработчик завершения валидации"""
         self.progress_bar.setVisible(False)
 
         if is_valid:
-            self.validation_status.setText("✓ Конфигурация валидна")
+            self.validation_status.setText("✓ Структура конфигурации проверена")
             self.validation_status.setStyleSheet("color: green; font-weight: bold;")
             self.restore_btn.setEnabled(True)
         else:
@@ -457,58 +380,31 @@ class ConfigRestoreDialog(QDialog):
                     change_item.setText(1, str(current_val)[:50] + ("..." if len(str(current_val)) > 50 else ""))
                     change_item.setText(2, str(new_val)[:50] + ("..." if len(str(new_val)) > 50 else ""))
 
-    def _create_backup(self):
-        """Создать backup текущей конфигурации"""
-        try:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_filename = f"config_backup_{timestamp}.json"
-
-            # Здесь должна быть логика сохранения backup
-            # Пока просто показываем сообщение
-            QMessageBox.information(
-                self,
-                "Backup создан",
-                f"Backup текущей конфигурации сохранен как {backup_filename}"
-            )
-
-            self.logger.info(f"Backup конфигурации создан: {backup_filename}")
-
-        except Exception as e:
-            self.logger.error(f"Ошибка создания backup: {e}")
-            QMessageBox.warning(self, "Ошибка", f"Не удалось создать backup: {str(e)}")
-
     def _restore_config(self):
-        """Восстановить конфигурацию"""
-        if not self.config_to_restore:
-            QMessageBox.warning(self, "Ошибка", "Нет конфигурации для восстановления")
+        if not self.restore_btn.isEnabled():
+            return
+        message = (
+            f"Записать выбранную конфигурацию в {self.target_path}?"
+            if self.target_path else "Загрузить выбранную конфигурацию в редактор?"
+        )
+        reply = QMessageBox.question(
+            self, "Подтверждение восстановления", message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
             return
 
-        # Подтверждение
-        reply = QMessageBox.question(
-            self,
-            "Подтверждение восстановления",
-            "Вы уверены, что хотите восстановить эту конфигурацию?\n\n"
-            "Текущая конфигурация будет заменена.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            # Отправляем сигнал с конфигурацией для восстановления
-            restore_data = {
-                'config': self.config_to_restore,
-                'restart_pipeline': self.restart_pipeline_btn.isChecked(),
-                'job_id': self.job_data.get('job_id'),
-                'project_id': self.job_data.get('project_id')
-            }
-
-            self.config_restored.emit(restore_data)
-            self.accept()
-
-    def closeEvent(self, event):
-        """Обработчик закрытия окна"""
-        if self.validation_thread and self.validation_thread.isRunning():
-            self.validation_thread.terminate()
-            self.validation_thread.wait()
-
-        event.accept()
+        data = {"config_info": self.job_data, "config": self.config_to_restore,
+                "job_id": self.job_data["job_id"], "project_id": self.job_data.get("project_id")}
+        if self.target_path:
+            try:
+                result = self.restore_file()
+                if not result.get("success") or not result.get("target_path"):
+                    raise ValueError(result.get("error") or "Запись не подтверждена")
+            except Exception as exc:
+                QMessageBox.critical(self, "Ошибка восстановления", str(exc))
+                return
+            data.update(result)
+        self.config_restored.emit(data)
+        self.accept()

@@ -1,12 +1,15 @@
 import datetime
+from threading import Lock, local
 import json
 import cv2
 from ..utils import utils
+from ..database.config_restore import decode_configuration
 import psycopg2
 from ..utils import utils
 from .database_controller_base import DatabaseControllerBase
 from psycopg2 import sql
 from psycopg2 import pool
+from psycopg2.extras import Json
 import copy
 from ..utils import threading_events
 from ..core.logger import get_module_logger
@@ -33,12 +36,18 @@ RETENTION_PREDICATES = {
 
 
 class DatabaseControllerPg(DatabaseControllerBase):
+    journal_only = False
+
     def __init__(self, system_params, controller_type='Writer'):
         self.logger = get_module_logger("database_controller_pg")
         super().__init__(controller_type)
+        self.journal_only = controller_type == "Journal"
         self.configuration_info = system_params
         self.cameras_params = system_params.get('pipeline', {}).get('sources', dict())
         self.conn_pool = None
+        self._write_context = local()
+        self._receipt_lock = Lock()
+        self._acknowledged = []
         self.user_name = ""
         self.password = ""
         self.database_name = ""
@@ -80,6 +89,11 @@ class DatabaseControllerPg(DatabaseControllerBase):
         self.admin_user_name = self.params.get('admin_user_name', 'postgres')
         self.admin_password = self.params.get('admin_password', '')
         self.image_dir = self.params.get('image_dir', self.image_dir)
+        if self.journal_only:
+            # Standard site credentials contain connection fields only.
+            self.create_new_project = False
+            self.tables = {}
+            return
         self.create_new_project = self.params['create_new_project']
         self.tables = copy.deepcopy(self.params['tables'])
         self.preview_width = self.params.get('preview_width', 150)
@@ -131,6 +145,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
         self.set_params_impl()
 
     def init_impl(self):
+        if self.journal_only:
+            return True
         self._create_db(self.params['database_name'])
         self.start()
         return True
@@ -170,7 +186,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
                 port=self.port,
                 database=self.database_name,
                 connect_timeout=self.connect_timeout_secs,
-                options=f"-c statement_timeout={self.statement_timeout_ms}ms",
+                options=(f"-c statement_timeout={self.statement_timeout_ms}ms"
+                         + (" -c default_transaction_read_only=on" if self.journal_only else "")),
                 keepalives=1,
                 keepalives_idle=10,
                 keepalives_interval=5,
@@ -178,6 +195,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
             )
 
             self.logger.info("Database connection pool created successfully")
+            if self.journal_only:
+                return  # No migrations, receipt tables, projects or jobs for Web reads.
 
         except psycopg2.OperationalError as ex:
             # Детальное логирование ошибок подключения, но без проброса исключения
@@ -229,6 +248,12 @@ class DatabaseControllerPg(DatabaseControllerBase):
             return
 
         try:
+            from .migrations import WRITE_RECEIPTS_DDL
+
+            try:
+                self.query_checked(WRITE_RECEIPTS_DDL)
+            except psycopg2.Error:
+                self.logger.warning("Cannot initialize PostgreSQL write receipts", exc_info=True)
             for table_name in self.tables.keys():
                 self.create_table(table_name)
 
@@ -258,6 +283,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
     def disconnect_impl(self):
         self.stop()
         if self.conn_pool:
+            if getattr(self, "_acknowledged", None):
+                self.flush_write_receipts()
             self.conn_pool.closeall()
             self.conn_pool = None
 
@@ -280,6 +307,63 @@ class DatabaseControllerPg(DatabaseControllerBase):
             )
             return None
 
+    def write_once(self, operation_id, query_string, data):
+        """Pass a stable retry key to one transaction on this worker thread."""
+        self._write_context.operation_id = operation_id
+        try:
+            return self.query_once(query_string, data)
+        finally:
+            self._write_context.operation_id = None
+
+    def acknowledge_write(self, operation_id):
+        # Only forget a receipt once its file was unlinked. Never expire receipts
+        # by age: an offline spool can come back after an arbitrarily long time.
+        with self._receipt_lock:
+            self._acknowledged.append(operation_id)
+            if len(self._acknowledged) < 128:
+                return
+        self.flush_write_receipts()
+
+    def flush_write_receipts(self):
+        with self._receipt_lock:
+            batch, self._acknowledged = self._acknowledged, []
+        if not batch:
+            return
+        try:
+            self.query_once("DELETE FROM evileye_write_receipts WHERE operation_id = ANY(%s::uuid[])",
+                            (batch,))
+        except Exception:
+            self.logger.warning("Could not remove %d acknowledged PostgreSQL receipts",
+                                len(batch), exc_info=True)
+
+    @staticmethod
+    def _execute_checked(cursor, query_string, data, operation_id):
+        if operation_id:
+            try:
+                cursor.execute(
+                    "INSERT INTO evileye_write_receipts(operation_id) VALUES (%s) "
+                    "ON CONFLICT DO NOTHING RETURNING operation_id", (operation_id,)
+                )
+            except psycopg2.ProgrammingError as exc:
+                # The receipt migration may be awaiting a DBA grant. Keep
+                # the operation in the spool without attempting an unsafe write.
+                raise psycopg2.OperationalError("Write receipts unavailable") from exc
+            if cursor.fetchone() is None:
+                cursor.execute("SELECT result FROM evileye_write_receipts WHERE operation_id = %s",
+                               (operation_id,))
+                return cursor.fetchone()[0]
+        cursor.execute(query_string, data)
+        try:
+            result = cursor.fetchall()
+        except psycopg2.ProgrammingError:
+            result = None
+        if operation_id and result is not None:
+            # Objects and zones need RETURNING data even when COMMIT succeeded
+            # but its response was lost before images could be saved.
+            cursor.execute("UPDATE evileye_write_receipts SET result = %s WHERE operation_id = %s",
+                           (Json(result), operation_id))
+        return result
+
     def query_once(self, query_string, data=None):
         """Execute one checked SQL attempt; the caller owns any retry policy."""
         pool = self.conn_pool
@@ -290,11 +374,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
         cursor = None
         try:
             cursor = connection.cursor()
-            cursor.execute(query_string, data)
-            try:
-                result = cursor.fetchall()
-            except psycopg2.ProgrammingError:
-                result = None
+            operation_id = getattr(getattr(self, "_write_context", None), "operation_id", None)
+            result = DatabaseControllerPg._execute_checked(cursor, query_string, data, operation_id)
             connection.commit()
         except Exception:
             if cursor is not None:
@@ -407,7 +488,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
 
     def _save_image(self, preview_path, frame_path, image, box=None, zone_coords=None):
         if self._image_storage:
-            self._image_storage.save_image(preview_path, frame_path, image, box, zone_coords=zone_coords)
+            return self._image_storage.save_image(preview_path, frame_path, image, box, zone_coords=zone_coords)
+        raise RuntimeError("image storage not initialized")
 
     def get_fields_names(self, table_name):
         if self.conn_pool is None:
@@ -794,7 +876,7 @@ class DatabaseControllerPg(DatabaseControllerBase):
                 'creation_time': creation_time,
                 'finish_time': finish_time,
                 'status': status,
-                'configuration_info': json.loads(config_info) if config_info else None
+                'configuration_info': decode_configuration(config_info) if config_info is not None else None
             }
 
             self.logger.info(f"Retrieved configuration for job_id: {job_id}")
@@ -855,7 +937,7 @@ class DatabaseControllerPg(DatabaseControllerBase):
                     'finish_time': finish_time,
                     'status': status,
                     'usage_count': usage_count,
-                    'configuration_info': json.loads(config_info) if config_info else None
+                    'configuration_info': decode_configuration(config_info) if config_info is not None else None
                 })
 
             self.logger.info(f"Retrieved {len(result)} unique configurations")
@@ -929,7 +1011,7 @@ class DatabaseControllerPg(DatabaseControllerBase):
                     'creation_time': creation_time,
                     'finish_time': finish_time,
                     'status': status,
-                    'configuration_info': json.loads(config_info) if config_info else None
+                    'configuration_info': decode_configuration(config_info) if config_info is not None else None
                 })
 
             self.logger.info(f"Retrieved {len(result)} configuration history records")

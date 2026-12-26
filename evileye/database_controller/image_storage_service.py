@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Optional, Tuple
 import os
 import time
+import uuid
 import cv2
 import numpy as np
 from ..core.logger import get_module_logger
@@ -82,15 +83,38 @@ class ImageStorageService:
         preview_save_dir = os.path.join(image_dir_resolved, preview_path)
         frame_save_dir = os.path.join(image_dir_resolved, frame_path)
 
-        # Создаем директории если нужно
-        os.makedirs(os.path.dirname(preview_save_dir), exist_ok=True)
-        os.makedirs(os.path.dirname(frame_save_dir), exist_ok=True)
+        # Each destination can be on a different volume. A preview failure
+        # must neither hide a saved frame nor prevent it from being written.
+        frame_saved = self.write_file(frame_save_dir, image.image, self.logger)
+        try:
+            preview = self._make_preview(image.image, box, zone_coords, draw_boxes)
+            preview_saved = self.write_file(preview_save_dir, preview, self.logger)
+        except Exception as exc:
+            self.logger.error("Cannot prepare preview %s: %s", preview_save_dir, exc)
+            preview_saved = False
+        return preview_saved, frame_saved
 
-        # Сохраняем полный кадр (без изменений)
-        frame_saved = cv2.imwrite(frame_save_dir, image.image)
+    @staticmethod
+    def write_file(path, pixels, logger):
+        """Keep any previous good image if the codec or filesystem fails."""
+        directory, filename = os.path.split(path)
+        temporary = os.path.join(directory, f".{uuid.uuid4().hex}{os.path.splitext(filename)[1]}")
+        try:
+            os.makedirs(directory or ".", exist_ok=True)
+            if not cv2.imwrite(temporary, pixels):
+                raise OSError("cv2.imwrite returned False")
+            os.replace(temporary, path)
+            return True
+        except Exception as exc:
+            logger.error("Cannot save image %s: %s", path, exc)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            return False
 
-        # Создаем и сохраняем превью с сохранением пропорций (no extra full-frame copy)
-        preview = self.resize_preserving_aspect(image.image, self.preview_width, self.preview_height)
+    def _make_preview(self, pixels, box, zone_coords, draw_boxes):
+        preview = self.resize_preserving_aspect(pixels, self.preview_width, self.preview_height)
         preview_h, preview_w = preview.shape[:2]
 
         if draw_boxes and box is not None:
@@ -111,12 +135,7 @@ class ImageStorageService:
                         preview, preview_w, preview_h, box
                     )
 
-        preview_saved = cv2.imwrite(preview_save_dir, preview)
-
-        if not preview_saved or not frame_saved:
-            self.logger.error(f"ERROR: can't save image file {frame_save_dir}")
-
-        return preview_saved, frame_saved
+        return preview
 
     def _warn_none_image(self, message: str) -> None:
         now = time.time()

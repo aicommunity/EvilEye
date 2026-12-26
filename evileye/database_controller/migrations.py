@@ -9,6 +9,15 @@ from __future__ import annotations
 from typing import Iterable, Tuple, Optional
 
 
+WRITE_RECEIPTS_DDL = """
+CREATE TABLE IF NOT EXISTS evileye_write_receipts (
+    operation_id uuid PRIMARY KEY,
+    result jsonb,
+    committed_at timestamptz NOT NULL DEFAULT now()
+)
+"""
+
+
 def _apply_alter_statements(db_controller, statements: Iterable[str]) -> None:
     for stmt in statements:
         db_controller.query(stmt, None)
@@ -69,6 +78,7 @@ def apply_startup_migrations(db_controller, logger: Optional[object] = None) -> 
         pass
 
     stmts: Tuple[str, ...] = (
+        WRITE_RECEIPTS_DDL,
         # Rename legacy FOV events table if present
         """
         DO $$

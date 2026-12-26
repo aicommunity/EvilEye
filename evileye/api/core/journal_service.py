@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
+from threading import Lock
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -12,6 +14,8 @@ from evileye.api.core.journal_grouping import group_events_rows, group_objects_r
 from evileye.api.core.journal_time import normalize_row_times
 from evileye.api.core.server_state import get_current_config_path
 from evileye.database.config_history_manager import ConfigHistoryManager
+from evileye.database.config_restore import ConfigRevisionConflict, file_revision
+from evileye.api.core.safe_paths import safe_config_name
 from evileye.database_controller.database_controller_pg import DatabaseControllerPg
 from evileye.visualization_modules.journal_data_source_db import DatabaseJournalDataSource
 from evileye.visualization_modules.journal_data_source_json import JsonLabelJournalDataSource
@@ -93,7 +97,10 @@ def _apply_date_scope(source: Any, scope: dict[str, Any]) -> None:
 
 
 _db_controller_cache: DatabaseControllerPg | None = None
-_db_controller_failed: bool = False
+_db_retry_at = 0.0
+_db_probe_at = 0.0
+_db_key = None
+_db_lock = Lock()
 _grouped_row_cache: dict[str, dict[str, dict[str, Any]]] = {"events": {}, "objects": {}}
 _json_source_cache: dict[tuple[str, str | None], JsonLabelJournalDataSource] = {}
 _runtime_params_cache: tuple[str, float, dict[str, Any]] | None = None
@@ -353,32 +360,46 @@ def _merge_current_filters(
 
 
 def _db_controller() -> Optional[DatabaseControllerPg]:
-    global _db_controller_cache, _db_controller_failed
-    if _db_controller_failed:
-        return None
-    if _db_controller_cache is not None:
-        try:
-            if _db_controller_cache.is_connected():
-                return _db_controller_cache
-        except Exception:
-            _db_controller_cache = None
+    """Retry transient outages without creating jobs or blocking every poll."""
+    global _db_controller_cache, _db_key, _db_retry_at, _db_probe_at
     if not _database_enabled_in_config():
         return None
-    db_config = _database_config()
-    if not db_config:
-        return None
-    controller = DatabaseControllerPg(_runtime_params())
-    try:
-        controller.set_params(**db_config)
-        controller.init()
-        controller.connect()
-        if not controller.is_connected():
-            _db_controller_failed = True
+    with _db_lock:
+        db_config = _database_config()
+        key = (db_config, _current_config_path())
+        if _db_controller_cache is not None:
+            try:
+                if key == _db_key and _db_controller_cache.is_connected():
+                    if time.monotonic() >= _db_probe_at:
+                        _db_controller_cache.query_once("SELECT 1")
+                        _db_probe_at = time.monotonic() + 5.0
+                    return _db_controller_cache
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Journal connection lost (%s)", type(exc).__name__)
+            try:
+                _db_controller_cache.disconnect()
+            except Exception as exc:
+                logging.getLogger(__name__).debug("Journal disconnect failed (%s)", type(exc).__name__)
+            _db_controller_cache = None
+        if not db_config or (key == _db_key and time.monotonic() < _db_retry_at):
             return None
-        _db_controller_cache = controller
-        return controller
-    except Exception:
-        _db_controller_failed = True
+        _db_key = key
+        controller = None
+        try:
+            controller = DatabaseControllerPg(_runtime_params(), controller_type="Journal")
+            controller.set_params(**db_config)
+            controller.init()
+            controller.connect()
+            if controller.is_connected():
+                _db_controller_cache = controller
+                _db_retry_at = 0.0
+                _db_probe_at = time.monotonic() + 5.0
+                return controller
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Journal initialization failed (%s)", type(exc).__name__)
+            if controller is not None:
+                controller.stop()
+        _db_retry_at = time.monotonic() + 5.0
         return None
 
 
@@ -967,18 +988,32 @@ def compare_config_history(job_id1: int, job_id2: int) -> dict[str, Any]:
     return result
 
 
-def restore_config_history(job_id: int, target_name: str) -> dict[str, Any]:
-    safe = Path(target_name).name
-    if safe != target_name or ".." in target_name:
+def _config_history_target(target_name: str) -> Path:
+    safe = safe_config_name(target_name)
+    if safe != target_name or ":" in safe or "\x00" in safe:
         raise ValueError("Invalid target config name")
     target = configs_dir() / safe
-    if not target.parent.exists():
+    if not target.parent.is_dir():
         raise FileNotFoundError("configs directory not found")
+    if target.is_symlink():
+        raise ValueError("Invalid target config name")
+    return target
+
+
+def config_history_revision(target_name: str) -> dict[str, str]:
+    return {"revision": file_revision(_config_history_target(target_name))}
+
+
+def restore_config_history(job_id: int, target_name: str, expected_revision: str | None = None) -> dict[str, Any]:
+    target = _config_history_target(target_name)
     controller = _db_controller()
     if controller is None:
         raise ValueError("Database unavailable for restore")
     manager = ConfigHistoryManager(controller)
-    result = manager.restore_configuration(job_id, str(target), create_backup=True)
+    result = manager.restore_configuration(job_id, str(target), create_backup=True,
+                                           expected_revision=expected_revision)
+    if result.get("reason") == "revision_conflict":
+        raise ConfigRevisionConflict(result["error"])
     if not result.get("success"):
         raise ValueError(result.get("error") or "Restore failed")
     return result

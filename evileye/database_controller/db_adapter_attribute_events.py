@@ -1,5 +1,5 @@
 import os
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import QueryType, EventType
 from ..utils import threading_events
 from ..utils import utils
@@ -7,7 +7,9 @@ from psycopg2 import sql
 from .event_image_writer import EventImageWriter
 
 
-class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
+class DatabaseAdapterAttributeEvents(PreparedDatabaseAdapter):
+    image_fields = {'insert': 'img_found', 'update': 'img_finished'}
+
     def __init__(self, db_controller):
         super().__init__(db_controller)
         self._event_image_writer = EventImageWriter(
@@ -24,7 +26,7 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
         # event_name must match AttributeEvent.get_name()
         self.event_name = self.params['event_name']
 
-    def _insert_impl(self, event):
+    def _prepare_insert(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_saving(event)
         query_type = QueryType.INSERT
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
@@ -32,12 +34,10 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
             sql.SQL(",").join(map(sql.Identifier, fields)),
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
-        self.queue_in.put((query_type, insert_query, data, preview_path, frame_path, getattr(event, 'img_found', None),
-                           getattr(event, 'box_found', None)))
-        # Queue holds the snapshot for IO; drop event-owned ref (same as zone adapter).
-        event.img_found = None
+        return (query_type, insert_query, data, preview_path, frame_path, getattr(event, 'img_found', None),
+                           getattr(event, 'box_found', None))
 
-    def _update_impl(self, event):
+    def _prepare_update(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_updating(event)
         query_type = QueryType.UPDATE
         data.append(event.event_id)
@@ -48,10 +48,8 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
                 sql.Composed([sql.Identifier(field), sql.SQL(" = "), sql.Placeholder()]) for field in fields),
             selected=sql.Placeholder(),
             fields=sql.SQL(",").join(map(sql.Identifier, fields)))
-        self.queue_in.put(
-            (query_type, update_query, data, preview_path, frame_path, getattr(event, 'img_finished', None),
-             getattr(event, 'box_finished', None)))
-        event.img_finished = None
+        return (query_type, update_query, data, preview_path, frame_path, getattr(event, 'img_finished', None),
+             getattr(event, 'box_finished', None))
 
     def _process_queue_item(self, item):
         query_type, query_string, data, preview_path, frame_path, image, box = item
@@ -59,11 +57,12 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
         if query_string is None:
             return
 
-        self.db_controller.query_once(query_string, data)
+        self._checked_write(query_string, data)
         try:
             if image is not None and preview_path is not None and frame_path is not None and box is not None:
                 self._save_image(preview_path, frame_path, image, box)
         except Exception as exc:
+            self._media_failed = True
             self._record_failure(
                 'save attribute event images', exc, category='terminal_write'
             )
@@ -122,7 +121,7 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
                 fields_for_updating['preview_path_finished'], fields_for_updating['frame_path_finished'])
 
     def _save_image(self, preview_path, frame_path, image, box):
-        self._event_image_writer.save(preview_path, frame_path, image, box=box, draw_boxes=False)
+        self._record_media_result(self._event_image_writer.save(preview_path, frame_path, image, box=box, draw_boxes=False))
 
     def _get_img_path(self, image_type, obj_event_type, event, time_stamp=None, time_lost=None):
         save_dir = self.db_params['image_dir']
@@ -145,14 +144,6 @@ class DatabaseAdapterAttributeEvents(DatabaseAdapterBase):
                 subdir = 'LostFrames'
         obj_type_path = os.path.join(images_dir, subdir)
 
-        if not os.path.exists(events_dir):
-            os.makedirs(events_dir, exist_ok=True)
-        if not os.path.exists(current_day_path):
-            os.makedirs(current_day_path, exist_ok=True)
-        if not os.path.exists(images_dir):
-            os.makedirs(images_dir, exist_ok=True)
-        if not os.path.exists(obj_type_path):
-            os.makedirs(obj_type_path, exist_ok=True)
 
         obj_id = event.object_id
         if obj_event_type == 'attribute_found':
