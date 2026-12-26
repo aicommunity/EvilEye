@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -549,46 +549,7 @@ def spawn_managed_pipeline(
 
     # Prefer a per-config systemd scope so MemoryMax/MemoryHigh apply to managed runs too.
     if sys.platform.startswith("linux") and shutil.which("systemd-run"):
-        from evileye.watchdog_native import (
-            pipeline_stdout_log_path,
-            scope_unit_name_for_config,
-            stop_evileye_run_scope,
-        )
-
-        stop_evileye_run_scope(config=config_path)
-        unit = scope_unit_name_for_config(config_path)
-        log_path = pipeline_stdout_log_path(root, config_path)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        # Quote argv for bash -c; env is passed via --setenv.
-        quoted = " ".join(shlex.quote(a) for a in cmd)
-        bash_cmd = f"exec {quoted} >>{shlex.quote(str(log_path))} 2>&1"
-        sd_argv = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            f"--unit={unit}",
-            "--no-block",
-            "--collect",
-            f"--working-directory={root}",
-            *_pipeline_scope_memory_props(),
-            *_pipeline_scope_setenv(root, env),
-        ]
-        for key, val in env.items():
-            if key.startswith("EVILEYE_") or key in {"PYTHONUNBUFFERED", "DISPLAY", "XAUTHORITY"}:
-                # Avoid duplicating keys already added by _pipeline_scope_setenv.
-                if any(a == f"--setenv={key}={val}" or a.startswith(f"--setenv={key}=") for a in sd_argv):
-                    continue
-                sd_argv.append(f"--setenv={key}={val}")
-        sd_argv.extend(["bash", "-c", bash_cmd])
-        proc = subprocess.run(sd_argv, check=False, capture_output=True, text=True)
-        combined = f"{proc.stdout or ''}{proc.stderr or ''}"
-        # systemd-run --scope --no-block prints "Running scope as unit: ..." on success;
-        # some environments still return a non-zero status with that banner.
-        started = "Running scope as unit:" in combined
-        if proc.returncode != 0 and not started:
-            raise RuntimeError((proc.stderr or proc.stdout or "systemd-run managed spawn failed").strip())
-        pid = _poll_cli_or_child_pid(str(config_path), root=root, timeout=8.0)
-        _write_spawn_pid_record(config_path, pid, root=root)
+        pid = _spawn_pipeline_scope(cmd, config_path=config_path, root=root, env=env, managed=True)
         return SpawnResult(pid=int(pid or 0), mode="managed", config_path=str(config_path))
 
     # Fallback when systemd-run is unavailable: fully detach so the CLI does not
@@ -612,14 +573,15 @@ def spawn_managed_pipeline(
     return SpawnResult(pid=pid, mode="managed", config_path=str(config_path))
 
 
-def _write_spawn_pid_record(config_path, cli_pid: int, *, root) -> None:
-    """TD-AUD-T8: persist the spawned CLI pid so the watchdog needs no argv guessing."""
+def _write_spawn_pid_record(config_path, cli_pid: int, *, root, managed: bool = False) -> None:
+    """TD-AUD-T8: persist the spawned CLI or managed process pid so the watchdog needs no argv guessing."""
     try:
         from evileye.watchdog_native import clear_pid_record, write_pid_record
 
         clear_pid_record(str(config_path), root=root)  # a fresh spawn replaces any stale record
         if int(cli_pid or 0) > 0:
-            write_pid_record(str(config_path), cli_pid=int(cli_pid), root=root)
+            write_pid_record(str(config_path), cli_pid=0 if managed else int(cli_pid),
+                             child_pid=int(cli_pid) if managed else 0, root=root)
     except Exception:
         pass
 
@@ -636,34 +598,50 @@ def _pipeline_scope_memory_props() -> list[str]:
     return props
 
 
-def _pipeline_scope_setenv(root: Path, env: dict[str, str] | None = None) -> list[str]:
-    """Forward selected EVILEYE_* into systemd-run --setenv."""
-    src = env if env is not None else os.environ
-    keys = (
-        "EVILEYE_SITE_DIR",
-        "EVILEYE_PERF_DIAG",
-        "EVILEYE_PERF_DIAG_EVERY",
-        "EVILEYE_TRACEMALLOC",
-        "EVILEYE_RESOURCE_STATS_EVERY_SEC",
-        "EVILEYE_EVENT_BUFFER_MAX_MB",
-        "EVILEYE_EVENT_BUFFER_FPS_MAX",
-        "EVILEYE_MP_PENDING_CAP",
-        "EVILEYE_MP_PENDING_CAP_TRACKER",
-        "DISPLAY",
-        "XAUTHORITY",
-        "DBUS_SESSION_BUS_ADDRESS",
-    )
-    out = [f"--setenv=EVILEYE_SITE_DIR={root}"]
-    seen = {"EVILEYE_SITE_DIR"}
-    for key in keys:
-        if key in seen:
-            continue
-        val = src.get(key)
-        if val is None or val == "":
-            continue
-        out.append(f"--setenv={key}={val}")
-        seen.add(key)
-    return out
+def _spawn_pipeline_scope(
+    cmd: list[str], *, config_path: Path, root: Path, env: dict[str, str], managed: bool,
+) -> int:
+    """Wait for systemd-run --scope to exec the requested command, not for pipeline exit."""
+    import psutil
+
+    from evileye.deploy_monitor.probes import role
+    from evileye.watchdog_native import pipeline_stdout_log_path, scope_unit_name_for_config
+
+    # A scope inherits the caller's environment. Keep API credentials out of argv.
+    # An occupied unit name must fail, never stop another site's same-named scope.
+    unit = scope_unit_name_for_config(config_path)
+    log = pipeline_stdout_log_path(root, config_path)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    argv = [
+        "systemd-run", "--user", "--scope", f"--unit={unit}", "--no-block", "--collect",
+        f"--working-directory={root}", *_pipeline_scope_memory_props(), *cmd,
+    ]
+    with log.open("ab") as output:
+        proc = subprocess.Popen(
+            argv, env=env, cwd=str(root), stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
+        )
+    # --no-block does not detach a scope. The same PID becomes process.py or the
+    # run CLI. Reap it later if the caller is a long-lived API instead of the CLI.
+    try:
+        deadline = time.monotonic() + (8 if managed else 5)
+        while time.monotonic() < deadline:
+            code = proc.poll()
+            if code is not None:
+                raise RuntimeError(f"{unit} exited during startup (code {code}), see {log}")
+            try:
+                owner = psutil.Process(proc.pid)
+                kind = role(owner.cmdline(), Path(owner.cwd()), root, str(config_path))
+            except psutil.Error:
+                kind = None
+            if kind == ("child" if managed else "cli") and proc.poll() is None:
+                _write_spawn_pid_record(config_path, proc.pid, root=root, managed=managed)
+                return proc.pid
+            time.sleep(0.1)
+        raise RuntimeError(f"{unit} did not exec the expected pipeline in time, see {log}")
+    finally:
+        if proc.poll() is None:
+            threading.Thread(target=proc.wait, name=f"wait-{unit}", daemon=True).start()
 
 
 def spawn_direct_pipeline(
@@ -673,11 +651,7 @@ def spawn_direct_pipeline(
     gui: Optional[bool] = None,
     detach: bool = False,
 ) -> SpawnResult:
-    from evileye.watchdog_native import (
-        pipeline_stdout_log_path,
-        scope_unit_name_for_config,
-        stop_evileye_run_scope,
-    )
+    from evileye.watchdog_native import pipeline_stdout_log_path
 
     root = _resolve_site(site_dir)
     config_path = _resolve_config_path(config, root)
@@ -698,35 +672,12 @@ def spawn_direct_pipeline(
             exit_code=int(proc.returncode),
         )
 
+    if sys.platform.startswith("linux") and shutil.which("systemd-run"):
+        pid = _spawn_pipeline_scope(run_cmd, config_path=config_path, root=root, env=env, managed=False)
+        return SpawnResult(pid=pid, mode="direct-detach", config_path=str(config_path))
+
     log_path = pipeline_stdout_log_path(root, config_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if sys.platform.startswith("linux") and shutil.which("systemd-run"):
-        stop_evileye_run_scope(config=config_path)
-        unit = scope_unit_name_for_config(config_path)
-        launcher = shutil.which("evileye") or f"{sys.executable} -m evileye.cli_wrapper"
-        bash_cmd = f"exec {launcher} run {config_path} {gui_flag} >>{log_path} 2>&1"
-        sd_argv = [
-            "systemd-run",
-            "--user",
-            "--scope",
-            f"--unit={unit}",
-            "--no-block",
-            "--collect",
-            f"--working-directory={root}",
-            *_pipeline_scope_memory_props(),
-            *_pipeline_scope_setenv(root, env),
-            "bash",
-            "-c",
-            bash_cmd,
-        ]
-        proc = subprocess.run(sd_argv, check=False, capture_output=True, text=True)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or "systemd-run failed").strip())
-        pid = _poll_cli_or_child_pid(str(config_path), root=root, timeout=5.0)
-        _write_spawn_pid_record(config_path, pid, root=root)
-        return SpawnResult(pid=int(pid or 0), mode="direct-detach", config_path=str(config_path))
-
     log_fh = open(log_path, "a", encoding="utf-8")
     try:
         proc = subprocess.Popen(
@@ -743,22 +694,6 @@ def spawn_direct_pipeline(
         log_fh.close()
     _write_spawn_pid_record(config_path, proc.pid, root=root)
     return SpawnResult(pid=proc.pid, mode="direct-detach", config_path=str(config_path))
-
-
-def _poll_cli_or_child_pid(config: str, *, root: Path, timeout: float = 5.0) -> int:
-    from evileye.watchdog_native import find_cli_and_child
-
-    deadline = time.time() + max(0.5, float(timeout))
-    last_pid = 0
-    while time.time() < deadline:
-        cli_pid, child_pid = find_cli_and_child(config, root=root)
-        pid = child_pid or cli_pid or 0
-        if pid:
-            last_pid = int(pid)
-            if child_pid:
-                return int(child_pid)
-        time.sleep(0.2)
-    return int(last_pid)
 
 
 def _wait_pipeline_alive(pid: int, *, timeout: float = 5.0) -> None:
