@@ -26,6 +26,11 @@ from .gstreamer_capture_recording import (
     suspend_recording,
 )
 
+# The capture worker has 2 s to exit in process mode. The outer limit also
+# bounds a blocked native pad.send_event(), not just the subsequent bus wait.
+_RECORDING_STOP_BUDGET_SEC = 1.5
+_RECORDING_EOS_WAIT_SEC = 1.0
+
 # Keep strong refs to Gst objects that timed out while leaving PLAYING/PAUSED.
 # Dropping the last Python ref in that state aborts the process (g_mutex_clear).
 # A reaper drops refs that reached NULL and caps the list so preserve-splitmux
@@ -1125,6 +1130,10 @@ class GStreamerCapturePipelineMixin:
                     if self.run_flag and not self._reconnecting:
                         threading.Thread(target=self._reconnect_loop, daemon=True).start()
                 else:
+                    # The bus watch already consumed this terminal EOS. A
+                    # loop with a flushing seek may reuse the same generation.
+                    if bus == getattr(self, "bus", None):
+                        self._eos_generation = getattr(self, "_pipeline_generation", None)
                     self.finished = True
                     self.is_working = False
             elif msg_type == Gst.MessageType.ERROR:
@@ -1407,8 +1416,11 @@ class GStreamerCapturePipelineMixin:
                     "appsink": None,
                     "skipped": True,
                 }
+            stop_event = getattr(self, "stop_event", None)
             state = {
                 "reason": reason,
+                "graceful_stop": reason == "release" and stop_event is not None and stop_event.is_set(),
+                "already_eos": getattr(self, "_eos_generation", None) == current,
                 "generation": int(getattr(self, "_pipeline_generation", 0)),
                 "pipeline": self.pipeline,
                 "bus": self.bus,
@@ -1431,6 +1443,24 @@ class GStreamerCapturePipelineMixin:
             self.is_working = False
             self._last_sample_wall_ts = 0.0
         return state
+
+    def _drain_recording_on_stop(self, pipeline, bus) -> bool:
+        """Drain both tee branches while the encoder, muxer and paths are still attached."""
+        try:
+            # Start downstream of rtspsrc so a camera that has stopped sending
+            # packets cannot prevent a local end-of-stream. Both sinks must
+            # finish before the pipeline posts its aggregate EOS.
+            tee = pipeline.get_by_name("t")
+            sink = tee.get_static_pad("sink") if tee is not None else None
+            if bus is None or sink is None or not sink.send_event(Gst.Event.new_eos()):
+                return False
+            message = bus.timed_pop_filtered(
+                int(_RECORDING_EOS_WAIT_SEC * Gst.SECOND), Gst.MessageType.EOS | Gst.MessageType.ERROR
+            )
+            return bool(message is not None and message.type == Gst.MessageType.EOS and message.src == pipeline)
+        except Exception as exc:
+            self.logger.warning("Could not drain recording on shutdown for %s: %s", self.source_names, exc)
+            return False
 
     def _native_teardown_body(self, state: dict, *, join_main_loop: bool) -> None:
         """GStreamer cleanup of an already-detached pipeline. Does not hold lifecycle locks."""
@@ -1483,10 +1513,6 @@ class GStreamerCapturePipelineMixin:
                     bus.remove_signal_watch()
                 except Exception:
                     pass
-                try:
-                    bus.set_flushing(True)
-                except Exception:
-                    pass
         except Exception:
             pass
 
@@ -1499,13 +1525,21 @@ class GStreamerCapturePipelineMixin:
         except Exception:
             abandoned = not self._generation_is_current(generation)
 
-        # Capture-pipeline teardowns must not finalize/NULL an open splitmux:
-        # qtmux/mp4mux rewrites incomplete fragments to 0B. Live evidence:
-        # _flush_recording_queue's set_state(NULL) on recording_queue alone
-        # zeroed a 96MB Cam4 fragment within ~10ms of teardown start.
-        # Strategy: detach (not NULL) the recording branch first, then NULL the
-        # capture/RTSP pipeline so orphan storms cannot keep UDP/decode alive.
+        # A flush or NULL before confirmed EOS can truncate the open MP4.
+        # Reconnect, cancellation and failed drains keep the detached fallback.
         had_recorder = state.get("recorder") is not None
+        drained = False
+        if had_recorder and state.get("graceful_stop") and not abandoned:
+            drained = state.get("already_eos") or self._drain_recording_on_stop(pipeline, bus)
+            if drained:
+                self.logger.info("Recording EOS confirmed for %s", self.source_names)
+            else:
+                self.logger.warning("Recording EOS unconfirmed on shutdown for %s", self.source_names)
+        if bus is not None:
+            try:
+                bus.set_flushing(True)
+            except Exception:
+                pass
         if not had_recorder:
             try:
                 self._flush_recording_queue(pipeline, generation)
@@ -1519,7 +1553,8 @@ class GStreamerCapturePipelineMixin:
                     recorder.stop_with_pipeline(
                         pipeline=pipeline,
                         Gst=Gst,
-                        finalize=False,
+                        finalize=drained,
+                        pipeline_eos=drained,
                         cancel_event=getattr(self, "_teardown_cancel", None),
                     )
                 except Exception:
@@ -1529,7 +1564,7 @@ class GStreamerCapturePipelineMixin:
             pass
 
         splitmux_attached = bool(
-            had_recorder and self._pipeline_has_attached_splitmux(pipeline)
+            had_recorder and not drained and self._pipeline_has_attached_splitmux(pipeline)
         )
 
         if self._generation_is_current(generation):
@@ -1677,6 +1712,8 @@ class GStreamerCapturePipelineMixin:
         self._gst_teardown_thread = worker
         worker.start()
         budget = float(getattr(CaptureConstants, "TEARDOWN_BUDGET_SEC", 15.0))
+        if state.get("graceful_stop") and state.get("recorder") is not None:
+            budget = min(budget, _RECORDING_STOP_BUDGET_SEC)
         if done.wait(budget):
             return
         try:

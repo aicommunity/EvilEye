@@ -2,7 +2,9 @@
 """Exercise GStreamer on a generated live stream inside a private Linux mount namespace.
 
 Run from the checkout with an installed environment and a private work directory.
-Both failure modes need unprivileged user namespaces and the GStreamer x264 plugin.
+Use --scenario shutdown to send SIGTERM to the synthetic capture process after
+several rotations and verify every fragment. All scenarios need unprivileged
+user namespaces, the GStreamer x264 plugin and ffprobe.
 No real camera, database, network listener or GPU is involved.
 """
 from __future__ import annotations
@@ -10,9 +12,11 @@ from __future__ import annotations
 import argparse
 import errno
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -67,6 +71,23 @@ def wait_for(predicate, description: str, timeout: float = 12.0) -> None:
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
+def verify_clips(data: Path, previous: set[Path]) -> list[int]:
+    # Include the last file even if empty. Checking only the first non-empty
+    # segment hides shutdowns that never wrote the final MP4 moov atom.
+    frames = []
+    for clip in sorted(set(data.glob("Streams/*/*/*.mp4")) - previous):
+        decoded = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
+             "stream=nb_read_frames", "-of", "csv=p=0", str(clip)], text=True, timeout=10,
+        ).strip()
+        if not decoded.isdecimal() or int(decoded) < 1:
+            raise RuntimeError(f"No decodable frames in {clip.name}")
+        frames.append(int(decoded))
+    if not frames:
+        raise RuntimeError("No finalized clips")
+    return frames
+
+
 def run_case(scenario: str, archive: Path) -> None:
     from evileye.capture.video_capture_gstreamer import Gst, VideoCaptureGStreamer
 
@@ -118,6 +139,32 @@ def run_case(scenario: str, archive: Path) -> None:
                 "required_mount": str(archive), "min_file_size_kb": 0, "segment_length_sec": 1,
                 "validate_video_integrity": False},
     )
+    if scenario == "shutdown":
+        try:
+            if not source.init():
+                raise RuntimeError("Synthetic camera could not initialize")
+            source.start()
+            wait_for(lambda: recording() and source.frame_id_counter >= 65, "multiple rotations")
+            expected = source.frame_id_counter
+            report("SIGTERM")
+            stopping = threading.Event()
+            previous_handler = signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+            try:
+                signal.raise_signal(signal.SIGTERM)
+                if not stopping.wait(1.0):
+                    raise RuntimeError("Signal was not delivered")
+            finally:
+                signal.signal(signal.SIGTERM, previous_handler)
+        finally:
+            start_stop = time.monotonic()
+            source.stop()
+            source.release()
+        elapsed = time.monotonic() - start_stop
+        decoded = verify_clips(data, set())
+        if elapsed > 2.0 or len(decoded) < 2 or sum(decoded) < expected or bus_errors:
+            raise RuntimeError(f"Shutdown took {elapsed:.3f}s, expected {expected} frames, decoded {decoded}")
+        report(f"PASS stop={elapsed:.3f}s decoded_frames={decoded}")
+        return
     try:
         if not source.init():
             raise RuntimeError("Synthetic camera could not initialize")
@@ -163,15 +210,7 @@ def run_case(scenario: str, archive: Path) -> None:
         if scenario == "mount" and not archive.is_mount() and any(archive.iterdir()):
             print("Unexpected fallback paths", [str(p) for p in archive.rglob("*")][:12], flush=True)
 
-    clips = sorted(f for f in data.glob("Streams/*/*/*.mp4") if f not in previous and f.stat().st_size)
-    if not clips:
-        raise RuntimeError("No finalized clip after recovery")
-    frames = subprocess.check_output(
-        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries",
-         "stream=nb_read_frames", "-of", "csv=p=0", str(clips[0])], text=True,
-    ).strip()
-    if int(frames) < 1:
-        raise RuntimeError("Recovered clip has no decodable frames")
+    frames = verify_clips(data, previous)
     report(f"PASS decoded_frames={frames}")
 
 
@@ -192,7 +231,7 @@ def isolated_worker(parent_namespace: str, scenario: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--scenario", choices=["enospc", "mount", "both"], default="both")
+    parser.add_argument("--scenario", choices=["enospc", "mount", "both", "shutdown"], default="both")
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() == 0:
         parser.error("Use an unprivileged Linux account")

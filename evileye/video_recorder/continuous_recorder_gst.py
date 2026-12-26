@@ -711,6 +711,7 @@ class GstContinuousRecorder(VideoRecorderBase):
         pipeline,
         Gst,
         finalize: bool = True,
+        pipeline_eos: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ) -> None:
         with self._lock:
@@ -743,7 +744,9 @@ class GstContinuousRecorder(VideoRecorderBase):
             except Exception:
                 pass
 
-        if not refs:
+        # Aggregate pipeline EOS means both sinks have closed. The caller
+        # NULLs the entire pipeline once. Never flush or re-send EOS here.
+        if not refs or pipeline_eos:
             return
 
         def _cancelled() -> bool:
