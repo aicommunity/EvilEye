@@ -37,11 +37,16 @@ git clone https://github.com/aicommunity/EvilEye.git
 cd EvilEye
 
 # Install in development mode
-pip install -e "."
+python -m pip install -e ".[dev]"
 
 # Check / prepare Web UI (SPA static + API packages)
 evileye web check
 ```
+
+Follow the [developer quickstart](docs/DEVELOPER_QUICKSTART.md) for a local
+video, a zone event test and an external plugin. `make install-dev` installs
+the same dependencies. `make test` runs unit tests and `make lint` checks
+undefined names and the mypy baseline.
 
 #### Docker (GPU)
 
@@ -82,7 +87,7 @@ Typical site bring-up:
 pip install -e .          # or: pip install evileye
 evileye deploy            # local site files only (no prompts, no OS service)
 evileye service install    # only if you want the Web UI server (web deps, HTTPS, OS service)
-# Open http://127.0.0.1:8181 (or https://…) → login as admin with bootstrap password from first-start log
+# Open http://127.0.0.1:8181 and sign in as admin using web_admin_bootstrap_password.txt
 # Change password → complete Basic setup in Настройка
 # Then run runtime if needed: evileye run configs/system.json --no-gui
 # Optional: evileye service uninstall / evileye prod init / watchdog via monitor/scripts/install_timer.sh
@@ -199,14 +204,16 @@ The `credentials.json` file contains database and camera access credentials:
     "admin_password": "your_db_password"
   },
   "web_auth": {
-    "enabled": false,
-    "username": "admin",
-    "password": "change_me"
+    "enabled": true,
+    "users": []
   }
 }
 ```
 
-**Security Warning**: The `credentials.json` file contains plain text passwords. Store this file securely and never commit it to version control. Consider using environment variables or a secure credential manager for production deployments.
+Keep `credentials.json` and the one-time password note private. With an empty
+`web_auth.users` list, the server creates `admin` on first startup. Read the
+note next to `credentials.json` and change the password immediately. See
+[first login and recovery](docs/WEB_UI_GUIDE.md#first-login-and-recovery).
 
 
 
@@ -688,11 +695,9 @@ evileye server --log-level debug
 **Веб-интерфейс (frontend):** React SPA раздаётся FastAPI из `evileye/api/static/`.
 
 ```bash
-# Preferred: rebuild SPA: evileye web build (also during service install)
-evileye web check
-evileye web check --check          # verify only
-evileye web check --scope system   # pip via sudo (asks confirmation)
-evileye web check --force --build  # reinstall missing pkgs + npm rebuild
+evileye web check          # verify API dependencies and SPA
+evileye web deps           # install missing Python API packages
+evileye web build --force  # rebuild SPA with npm
 
 # Manual frontend build (developers):
 cd evileye/api/frontend && npm install && npm run build

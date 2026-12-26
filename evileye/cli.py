@@ -1133,7 +1133,7 @@ def watchdog_install(
 def watchdog_uninstall(
     dry_run: bool = typer.Option(False, "--dry-run", help="Show plan without removing"),
 ) -> None:
-    """Remove native watchdog Scheduled Tasks / scripts."""
+    """Remove watchdog timers and units on Linux or Scheduled Tasks and scripts on Windows."""
     from evileye.watchdog_native import uninstall_watchdog
 
     try:
@@ -1141,7 +1141,7 @@ def watchdog_uninstall(
     except Exception as exc:
         console.print(f"[red]watchdog-uninstall failed: {exc}[/red]")
         raise typer.Exit(1) from exc
-    console.print("[green]Watchdog uninstalled[/green]")
+    console.print("[green]Watchdog uninstall dry run complete[/green]" if dry_run else "[green]Watchdog uninstalled[/green]")
 
 
 @app.command("watchdog-check")

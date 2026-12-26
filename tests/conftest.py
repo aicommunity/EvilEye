@@ -70,10 +70,10 @@ def ensure_test_videos(project_root_path):
 @pytest.fixture(autouse=True)
 def isolate_site_dir(tmp_path, monkeypatch):
     """Keep credentials.json and other site files out of the repository root."""
-    site = tmp_path / "evileye-site"
-    site.mkdir()
-    monkeypatch.setenv("EVILEYE_SITE_DIR", str(site))
-    return site
+    # The API fixtures put their configuration and users in tmp_path itself.
+    # A nested root silently bootstraps a second site during the same test.
+    monkeypatch.setenv("EVILEYE_SITE_DIR", str(tmp_path))
+    return tmp_path
 
 
 @pytest.fixture(autouse=True)

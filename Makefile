@@ -1,10 +1,11 @@
 # EvilEye Makefile
+PYTHON ?= python
 
-VERSION ?= $(shell python3 -c "import re; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', open('pyproject.toml', encoding='utf-8').read(), re.M).group(1))")
+VERSION ?= $(shell $(PYTHON) -c "import re; print(re.search(r'^version\s*=\s*\"([^\"]+)\"', open('pyproject.toml', encoding='utf-8').read(), re.M).group(1))")
 EVILEYE_IMAGE_GPU ?= evileye/app
 EVILEYE_IMAGE_CPU ?= evileye/app
 
-.PHONY: install install-dev uninstall clean test test-unit test-integration lint format docs acceptance-gate \
+.PHONY: install install-dev uninstall clean test test-unit test-integration test-pg-smoke lint format docs acceptance-gate \
 	docker-build docker-build-cpu docker-up docker-bootstrap-site docker-push \
 	install-docker-cli uninstall-docker-cli prepare-docker-host
 
@@ -12,18 +13,18 @@ all: install
 
 install:
 	@echo "Installing EvilEye package..."
-	pip install -e .
+	$(PYTHON) -m pip install -e .
 	@echo "✅ Installation complete"
 
 install-dev:
 	@echo "Installing EvilEye package with development dependencies..."
-	pip install -e ".[dev]"
+	$(PYTHON) -m pip install -e ".[dev]"
 	@echo "✅ Development installation complete"
 
 install-full: install-dev
 
 uninstall:
-	pip uninstall evileye -y
+	$(PYTHON) -m pip uninstall evileye -y
 
 clean:
 	rm -rf build/ dist/ *.egg-info/ __pycache__/ .pytest_cache/ .coverage htmlcov/
@@ -36,26 +37,32 @@ clean:
 test: test-unit
 
 test-unit:
-	pytest tests/unit -p no:cacheprovider -n auto -q
+	$(PYTHON) -m pytest tests/unit -p no:cacheprovider -n auto -q
 
 test-integration:
-	pytest tests/integration -p no:cacheprovider -n auto -q
+	$(PYTHON) -m pytest tests/integration -p no:cacheprovider -n auto -q
+
+test-pg-smoke:
+	$(PYTHON) scripts/check_pg_smoke.py
 
 lint:
-	python scripts/check_undefined_names.py
-	python scripts/check_mypy_ratchet.py
+	$(PYTHON) scripts/check_undefined_names.py
+	$(PYTHON) scripts/check_mypy_ratchet.py
 
 # TD-PS-D6/D7 acceptance gate (GPU/Linux host): frame-delivery budget.
 # make acceptance-gate VIDEO=/path/to/clip.mp4 [MIN_RATIO=0.92] [RUNS=3]
 acceptance-gate:
-	python scripts/tdps7_acceptance_gate.py --video $(VIDEO) 		--min-tracker-ratio $(or $(MIN_RATIO),0.92) --runs $(or $(RUNS),3) 		--report docs/TDPS7_ACCEPTANCE_LOG.md
+	$(PYTHON) scripts/tdps7_acceptance_gate.py --video "$(VIDEO)" \
+		--min-tracker-ratio $(or $(MIN_RATIO),0.92) --runs $(or $(RUNS),3) \
+		--seconds $(or $(SECONDS_PER_RUN),60) --min-input-frames $(or $(MIN_INPUT_FRAMES),810) \
+		--report "$(or $(REPORT),logs/tdps7_gate.md)"
 
 format:
-	black evileye/ tests/
-	isort evileye/ tests/
+	$(PYTHON) -m black evileye/ tests/
+	$(PYTHON) -m isort evileye/ tests/
 
 docs:
-	cd docs && make html
+	$(PYTHON) -m sphinx -b html docs build/docs
 
 reinstall: uninstall install
 reinstall-dev: uninstall install-dev

@@ -109,7 +109,7 @@ def test_run_summary_includes_config_name_and_logs(tmp_path, monkeypatch):
     monkeypatch.setattr(rr, "LOCK_FILE", tmp_path / ".lock")
 
     logs_dir = tmp_path / "logs"
-    logs_dir.mkdir()
+    logs_dir.mkdir(exist_ok=True)
     sid = "20260101_140000"
     (logs_dir / f"{sid}_evileye_main.log").write_text("ok", encoding="utf-8")
 

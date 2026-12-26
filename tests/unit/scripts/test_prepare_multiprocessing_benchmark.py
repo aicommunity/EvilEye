@@ -1,8 +1,26 @@
-from argparse import Namespace
 import json
+from argparse import Namespace
 from pathlib import Path
 
+import pytest
+
+from scripts import prepare_multiprocessing_benchmark as benchmark
 from scripts.prepare_multiprocessing_benchmark import prepare_configs
+
+
+@pytest.fixture(autouse=True)
+def local_benchmark_inputs(tmp_path, monkeypatch):
+    """Exercise config generation and path validation without downloading sample videos."""
+    relative = Path("configs/multi_videos.json")
+    data = json.loads((benchmark._repo_root() / relative).read_text(encoding="utf-8"))
+    for index, source in enumerate(data["pipeline"]["sources"]):
+        stub = tmp_path / f"source-{index}.mp4"
+        stub.touch()
+        source["camera"] = str(stub)
+    target = tmp_path / relative
+    target.parent.mkdir()
+    target.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(benchmark, "_repo_root", lambda: tmp_path.resolve())
 
 
 def test_prepare_configs_can_build_shared_detector_pool(tmp_path: Path):

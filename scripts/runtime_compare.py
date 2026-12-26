@@ -2,8 +2,8 @@
 """Compare end-to-end throughput of two EvilEye checkouts on the same clip and config.
 
 Both trees process the same video clip with the same detector/tracker settings and exit at
-end of file (``--autoclose``). Wall time is measured from the "Pipeline started" log line to
-process exit, so model loading is excluded; frames / seconds is the throughput. The branch
+end of file (``--autoclose``). Wall time is measured from process launch to exit,
+including model loading. Frames per wall second is the throughput. The branch
 also publishes runtime telemetry, polled through the control socket, to report queue drops.
 
     python scripts/runtime_compare.py --video v.mp4 --seconds 60 --runs 3 \
@@ -70,7 +70,8 @@ def build_config(tree: Path, clip: Path, model: str, tracker: bool, queue_size: 
             for item in cfg["pipeline"].get(stage, []):
                 item["execution_mode"] = execution_mode
     cfg["events_detectors"] = {}
-    cfg["controller"].update({"gui_enabled": False, "show_main_gui": False, "autoclose": True, "auto_restart": False})
+    cfg["controller"].update({"gui_enabled": False, "show_main_gui": False, "autoclose": True,
+                              "auto_restart": False, "use_database": False})
     cfg["record"].update({"enabled": False, "continuous_recording_enabled": False})
     cfg["storage_monitor"]["enabled"] = False
     cfg["server"]["enabled"] = False

@@ -79,6 +79,23 @@ tests/
 
 ## Запуск тестов
 
+Установите инструменты в активное окружение командой `python -m pip install -e ".[dev]"`.
+`make test` выполняет только unit-тесты. При выборе категории укажите
+точное имя подкаталога `tests/unit` или `tests/integration`. Например,
+`python tests/run_all_tests.py --type unit --category capture` ограничивает
+запуск каталогом `tests/unit/capture`. Неизвестная категория возвращает
+код 2 до запуска pytest.
+
+Для обязательной проверки PostgreSQL используйте отдельную одноразовую БД
+на localhost и задайте `EVILEYE_TEST_PG_HOST`, `EVILEYE_TEST_PG_PORT`,
+`EVILEYE_TEST_PG_USER`, `EVILEYE_TEST_PG_PASSWORD`, `EVILEYE_TEST_PG_DB`.
+Роль должна иметь право создавать схему в тестовой БД. Запустите
+`python scripts/check_pg_smoke.py` или `make test-pg-smoke`.
+Пропущенные проверки, отсутствие тестов и сбой подключения завершают
+команду ошибкой. Сценарий проверяет повтор записи при потере ответа COMMIT.
+В CI эта проверка блокирует сборку. Остальные интеграционные тесты
+выполняются отдельно.
+
 ### Все тесты
 
 ```bash

@@ -3,10 +3,10 @@
 Скрипт для запуска integration тестов.
 """
 
-import sys
-import subprocess
-from pathlib import Path
 import argparse
+import sys
+from pathlib import Path
+
 
 def check_environment():
     """Проверяет окружение для integration тестов."""
@@ -28,46 +28,15 @@ def check_environment():
     
     return len(warnings) == 0
 
+if __package__:
+    from .run_all_tests import run_tests
+else:
+    from run_all_tests import run_tests
+
 def run_integration_tests(category=None, verbose=False, markers=None):
-    """Запускает integration тесты."""
-    tests_dir = Path(__file__).parent
-    integration_dir = tests_dir / 'integration'
-    
-    if not integration_dir.exists():
-        print(f"Integration tests directory not found: {integration_dir}")
-        return 1
-    
-    # Проверяем окружение
     check_environment()
-    
-    # Определяем путь для pytest
-    if category:
-        test_path = integration_dir / category
-        if not test_path.exists():
-            print(f"Category not found: {test_path}")
-            return 1
-    else:
-        test_path = integration_dir
-    
-    # Собираем команду pytest
-    cmd = ['python3', '-m', 'pytest']
-    
-    if verbose:
-        cmd.append('-v')
-    else:
-        cmd.append('-q')
-    
-    # Добавляем маркеры если указаны
-    if markers:
-        cmd.extend(['-m', markers])
-    
-    cmd.append(str(test_path))
-    
-    print(f"Running integration tests: {' '.join(cmd)}")
-    print("=" * 80)
-    
-    result = subprocess.run(cmd, cwd=tests_dir.parent)
-    return result.returncode
+    return run_tests('integration', category, verbose, markers=markers)
+
 
 def main():
     """Главная функция."""

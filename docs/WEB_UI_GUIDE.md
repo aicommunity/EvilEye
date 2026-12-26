@@ -18,13 +18,34 @@ pip install evileye   # или: pip install -e . для разработки
 evileye deploy
 evileye service install
 # open http://127.0.0.1:8181 (or https://… if TLS was configured)
-# login as admin with bootstrap password from first-start log
+# login as admin using web_admin_bootstrap_password.txt in the site directory
 # change password → complete Basic Setup in Configure
 ```
 
 See [`CLI_SETUP_WEB.md`](CLI_SETUP_WEB.md).
 
 Deployment with or without a reverse proxy (Traefik, direct `:8181` TLS/HTTP): [`WEB_UI_REVERSE_PROXY.md`](WEB_UI_REVERSE_PROXY.md).
+
+## First login and recovery
+
+On the first server start with an empty `web_auth.users` list, read
+`web_admin_bootstrap_password.txt` next to the active site's `credentials.json`.
+Sign in as `admin` and change the password immediately. The change removes
+the note. The server logs its location only. Restrict access to this directory
+to the service account, including via Windows ACLs.
+
+If the server cannot save the note, it stops before creating the account.
+Check the selected site, free space and write permissions. If a stale note
+already exists, stop other server instances and verify that the user list
+is still empty before removing that note. Retry the same server command
+from the site. Alternatively, supply `EVILEYE_BOOTSTRAP_ADMIN_PASSWORD`
+through the service's secret manager for first setup only. This creates
+no note. Remove the environment setting after startup.
+
+An existing account keeps its password. The bootstrap environment variable
+cannot reset it. Use a second authorized administrator to change the password
+in **Users**, or restore a known-good credentials backup. Preserve malformed
+credentials for recovery. Never empty the user list as a reset procedure.
 
 ### Playback diagnostics
 
@@ -81,7 +102,7 @@ backup behavior, plugin installation workflow, API routes, and operator setting.
    evileye server --host 0.0.0.0 --port 8181 --no-reload
    ```
    If `server.ssl_*` is set, the same command listens with TLS (or pass `--ssl-certfile` / `--ssl-keyfile`). Open `https://127.0.0.1:8181` (`curl -k` until `certs/ca.crt` is trusted).
-4. Open Web UI → log in as `admin` with the bootstrap password from the first-start log → forced password change when `must_change_password` is set.
+4. Open Web UI and sign in as `admin` using the [one-time password](#first-login-and-recovery). Change the password when prompted.
 5. **Настройка**: Basic form → data directory, JSON vs PostgreSQL, sources, analytics, recording → Save / Save and run.
 6. APIs: `GET /api/v1/setup/status`, `GET|PUT /api/v1/setup/basic`, `POST /api/v1/setup/check-data-dir`, `POST /api/v1/setup/test-database`.
 

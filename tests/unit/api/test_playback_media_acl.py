@@ -18,7 +18,8 @@ ADMIN_PASSWORD = "correct-horse-battery"
 USER_PASSWORD = "secretpassword"
 
 
-def test_cameras_from_media_path_streams_and_composite():
+def test_cameras_from_media_path_streams_and_composite(monkeypatch):
+    monkeypatch.setattr("evileye.api.core.media_access._catalog_names", lambda: {"Cam2", "Cam3"})
     assert cameras_from_media_path("Streams/2026-01-01/Cam2/file.mp4") == ["Cam2"]
     assert cameras_from_media_path("Streams/2026-01-01/Cam2-Cam3/x.mp4") == ["Cam2", "Cam3"]
     assert cameras_from_media_path("Detections/2026-01-01/x.json") is None
@@ -29,7 +30,8 @@ def test_cameras_from_media_path_streams_and_composite():
     assert cameras_from_media_path("Events/2026-01-01/Metadata/x.json") is None
 
 
-def test_assert_media_composite_requires_all():
+def test_assert_media_composite_requires_all(monkeypatch):
+    monkeypatch.setattr("evileye.api.core.media_access._catalog_names", lambda: {"Cam2", "Cam3"})
     access = CameraAccess(
         unrestricted=False,
         allowed_names=frozenset({"Cam2"}),
