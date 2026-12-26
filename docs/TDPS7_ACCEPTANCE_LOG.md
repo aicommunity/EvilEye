@@ -1,7 +1,9 @@
 # TD-PS-D6 / TD-PS-D7 acceptance log
 
 The 2026-12-26 single-source GPU comparison passed the delivery threshold.
-Production acceptance remains open for multiple live sources and sustained recording.
+The [multi-camera qualification](MULTICAMERA_QUALIFICATION.ru.md) covers replay over
+local RTSP, disk pressure and reconnects. A sustained run on physical cameras
+and a repeatability check for latency across startup and reconnects remain open.
 The single-source check requires a median
 `TrackersOut/DetectorsIn` of at least 0.92 across three 60-second runs.
 Each run must exit cleanly before timeout and deliver at least 810 frames

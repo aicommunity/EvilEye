@@ -10,15 +10,32 @@ from deploy.prepare_preview import candidates, stage
 
 def original(tmp_path):
     root = str(tmp_path / "archive")
-    record = dict(enabled=True, continuous_recording_enabled=True,
-                  out_dir=root, retention_days=7, min_free_space_pct=80)
-    payload = dict(
-        database={"image_dir": root},
-        record=record,
-        storage_monitor=dict(enabled=True, path=root, max_dir_size_gb=200,
-                             retention_days={"streaming_video": 3, "event_videos": 3, "event_images": 180}),
-        pipeline={"sources": [dict(record=record, source_ids=ids) for ids in [[0], [1, 2], [3, 4]]]},
-    )
+    record = {
+        "enabled": True,
+        "continuous_recording_enabled": True,
+        "out_dir": root,
+        "retention_days": 7,
+        "min_free_space_pct": 80,
+    }
+    payload = {
+        "database": {"image_dir": root},
+        "record": record,
+        "storage_monitor": {
+            "enabled": True,
+            "path": root,
+            "max_dir_size_gb": 200,
+            "retention_days": {
+                "streaming_video": 3,
+                "event_videos": 3,
+                "event_images": 180,
+            },
+        },
+        "pipeline": {
+            "sources": [
+                {"record": record, "source_ids": ids} for ids in [[0], [1, 2], [3, 4]]
+            ]
+        },
+    }
     return json.dumps(payload).encode()
 
 
@@ -30,7 +47,11 @@ def test_preview_preserves_events_and_disables_old_cleanup_for_rollback(tmp_path
     storage = preview["storage_monitor"]
     assert storage["mode"] == "preview"
     assert storage["required_mount"] == str(tmp_path)
-    assert storage["retention_days"] == {"streaming_video": 30, "event_videos": 3, "event_images": 180}
+    assert storage["retention_days"] == {
+        "streaming_video": 30,
+        "event_videos": 3,
+        "event_images": 180,
+    }
     assert "max_dir_size_gb" not in storage
     assert [s["queue_size"] for s in preview["pipeline"]["sources"]] == [2, 2, 2]
     for target in [preview, *preview["pipeline"]["sources"]]:

@@ -17,7 +17,10 @@ from evileye.deploy_monitor import probes
 
 
 @pytest.fixture
-def site(tmp_path):
+def site(tmp_path, monkeypatch):
+    # Never create fixture streams inside a configured deployment archive.
+    for key in ("EVILEYE_DATA_DIR", "EVILEYE_DATA_ROOT"):
+        monkeypatch.delenv(key, raising=False)
     tmp_path = tmp_path / "watchdog"
     tmp_path.mkdir()
     (tmp_path / "monitor").mkdir()
@@ -107,6 +110,7 @@ def test_no_growth_required_for_disabled_and_event_only(site, record):
 
 def test_stream_progress_ignores_index_sidecars_and_empty_video(site):
     out = probes.output_paths(site, {"record": {"enabled": True}})
+    assert out.journal.is_relative_to(site)
     now = time.time()
     folder = out.journal / "Streams" / time.strftime("%Y-%m-%d") / "Cam1"
     folder.mkdir(parents=True)
