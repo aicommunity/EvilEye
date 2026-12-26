@@ -57,6 +57,14 @@ def _collect(prefix: str, scope: str, items: Mapping[str, Any], label: str, out:
 def render_prometheus(stats: Mapping[str, Any]) -> str:
     """Convert a ``Controller._collect_runtime_telemetry`` snapshot to Prometheus text."""
     metrics: dict[str, dict[str, Any]] = {}
+    components = stats.get("components") or {}
+    pipeline = components.get("pipeline") or {}
+    # Reuse the IPC snapshot. Preserve the controller's aggregate degraded flag.
+    stats = {**pipeline, **stats}
+    storage = components.get("storage") or {}
+    if isinstance(storage, Mapping):
+        _collect("evileye_storage", "storage", {"archive": storage}, "type", metrics)
+        _collect("evileye_storage", "camera", storage.get("cameras") or {}, "camera", metrics)
     _collect("evileye_module", "module", dict(stats.get("module_instances") or stats.get("modules") or {}), "module", metrics)
     _collect("evileye_stage", "stage", dict(stats.get("stages") or {}), "stage", metrics)
     overall = _numeric(stats.get("degraded"))

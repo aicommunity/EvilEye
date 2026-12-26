@@ -17,7 +17,14 @@ from .gstreamer_capture_common import (
     threading,
     time,
 )
-from .gstreamer_capture_recording import _RecordingFilesystemError
+from .gstreamer_capture_recording import (
+    _RecordingFilesystemError,
+    prepare_recording,
+    raise_on_recording_start_failure,
+    recording_enabled,
+    recording_storage_error,
+    suspend_recording,
+)
 
 # Keep strong refs to Gst objects that timed out while leaving PLAYING/PAUSED.
 # Dropping the last Python ref in that state aborts the process (g_mutex_clear).
@@ -514,11 +521,7 @@ class GStreamerCapturePipelineMixin:
 
         # If continuous recording is enabled, use tee to split stream: one to appsink, one to recording
         # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-        continuous_enabled = bool(
-            self.recording_params
-            and self.recording_params.enabled
-            and self.recording_params.continuous_recording_enabled
-        )
+        continuous_enabled = recording_enabled(self)
         if continuous_enabled:
             # Use tee to split stream
             # NOTE: tee requires queues on each branch to avoid blocking
@@ -573,11 +576,7 @@ class GStreamerCapturePipelineMixin:
         # (Note: _build_pipeline_candidates is only called for IpCamera, so sync is always true here)
         common_tail = " ! videoconvert"
         # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-        continuous_enabled = bool(
-            self.recording_params
-            and self.recording_params.enabled
-            and self.recording_params.continuous_recording_enabled
-        )
+        continuous_enabled = recording_enabled(self)
         if continuous_enabled:
             common_tail += " ! tee name=t"
             common_tail += " t. ! queue max-size-buffers=10 max-size-bytes=0 max-size-time=0 ! video/x-raw,format=BGR ! appsink name=sink emit-signals=true wait-on-eos=false enable-last-sample=false sync=true max-buffers=3 drop=true"
@@ -632,15 +631,35 @@ class GStreamerCapturePipelineMixin:
         """
         result = self.pipeline.set_state(Gst.State.PLAYING)
         if result == Gst.StateChangeReturn.FAILURE:
+            raise_on_recording_start_failure(self)
             raise RuntimeError("Failed to start GStreamer pipeline")
         if result != Gst.StateChangeReturn.ASYNC or not wait_for_async:
             return
 
         result, _state, _pending = self.pipeline.get_state(10 * Gst.SECOND)
         if result == Gst.StateChangeReturn.FAILURE:
+            raise_on_recording_start_failure(self)
             raise RuntimeError("GStreamer pipeline failed during startup")
         if result == Gst.StateChangeReturn.ASYNC:
             raise TimeoutError("GStreamer pipeline startup exceeded 10 seconds")
+
+    def _resume_file_before_play(self) -> None:
+        """Seek only on a fresh pipeline without a recorder, before PLAYING."""
+        target = getattr(self, "_recording_resume_ns", None)
+        self._recording_skip_before = target
+        self._recording_next_file_ns = None
+        if not target:
+            return
+        result = self.pipeline.set_state(Gst.State.PAUSED)
+        if result == Gst.StateChangeReturn.ASYNC:
+            result, _, _ = self.pipeline.get_state(2 * Gst.SECOND)
+        if result == Gst.StateChangeReturn.SUCCESS and self.pipeline.seek_simple(
+            Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE, target
+        ):
+            self.logger.info("Resuming file capture at %.3f s after recording failure", target / Gst.SECOND)
+        else:
+            # The appsink suppresses previously delivered samples for non-seekable files.
+            self.logger.warning("File seek unavailable. Suppressing duplicate frames until %.3f s", target / Gst.SECOND)
 
     def _init_pipeline(self):
         """
@@ -669,6 +688,7 @@ class GStreamerCapturePipelineMixin:
             self._teardown_pipeline("reinit_before_init", join_main_loop=True)
             if self._reconnect_teardown_still_running():
                 raise RuntimeError("GStreamer teardown still running")
+        prepare_recording(self)
         try:
             with self.pipeline_lock:
                 # For IP cameras, try multiple pipeline candidates
@@ -736,53 +756,16 @@ class GStreamerCapturePipelineMixin:
 
                                 # Setup recording branch if continuous recording enabled
                                 # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-                                continuous_enabled = bool(
-                                    self.recording_params
-                                    and self.recording_params.enabled
-                                    and self.recording_params.continuous_recording_enabled
-                                )
+                                continuous_enabled = recording_enabled(self)
                                 if continuous_enabled and not attempted_without_recording:
                                     try:
                                         self._setup_recording_branch()
-                                    except _RecordingFilesystemError as e:
-                                        # Disable recording due to FS issues, log once, and retry without recording
-                                        self._recording_disabled_due_to_fs = True
-                                        try:
-                                            if self.recording_params:
-                                                self.recording_params.enabled = False
-                                                self.recording_params.continuous_recording_enabled = False
-                                        except Exception:
-                                            pass
-                                        # Log once per source set
-                                        try:
-                                            src_key = tuple(self.source_names) if self.source_names else str(
-                                                self.source_address)
-                                        except Exception:
-                                            src_key = str(self.source_address)
-                                        if src_key not in self.__class__._recording_fs_error_logged:
-                                            self.__class__._recording_fs_error_logged.add(src_key)
-                                            self.logger.warning(
-                                                f"Recording disabled for {self.source_names} due to output path error: {e}. "
-                                                f"Video capture will continue without recording."
-                                            )
-                                        # Rebuild candidate without recording (no tee/recording_queue)
-                                        try:
-                                            new_candidates = self._build_pipeline_candidates()
-                                            # Preserve codec preference for this candidate
-                                            if "rtph265depay" in candidate_str:
-                                                codec_token = "rtph265depay"
-                                            elif "rtph264depay" in candidate_str:
-                                                codec_token = "rtph264depay"
-                                            else:
-                                                codec_token = None
-                                            if codec_token:
-                                                matched = [c for c in new_candidates if codec_token in c]
-                                                candidate_str = matched[0] if matched else new_candidates[0]
-                                            else:
-                                                candidate_str = new_candidates[0]
-                                        except Exception:
-                                            # Fallback: just disable tee by trying to re-init with new candidates list
-                                            pass
+                                    except _RecordingFilesystemError:
+                                        suspend_recording(self)
+                                        # Both codec candidates must lose their tee. Preserve order
+                                        # and retry this codec before moving to the next one.
+                                        candidates[:] = self._build_pipeline_candidates()
+                                        candidate_str = candidates[i - 1]
                                         attempted_without_recording = True
                                         continue
                                     except Exception as e:
@@ -802,6 +785,8 @@ class GStreamerCapturePipelineMixin:
                             # the GLib bus loop is running.
                             try:
                                 self._set_pipeline_playing(wait_for_async=False)
+                            except _RecordingFilesystemError:
+                                raise
                             except RuntimeError as e:
                                 last_error = f"Failed to start pipeline candidate {i}: {self._format_gst_diagnostic(e)}"
                                 continue
@@ -812,6 +797,8 @@ class GStreamerCapturePipelineMixin:
                                 self.logger.info(f"Pipeline candidate {i} succeeded!")
                             break
 
+                        except _RecordingFilesystemError:
+                            raise
                         except Exception as e:
                             details = self._format_gst_diagnostic(e)
                             self.logger.warning(f"Error with pipeline candidate {i}: {details}")
@@ -849,11 +836,7 @@ class GStreamerCapturePipelineMixin:
                     self._connect_appsink_callback()
 
                     # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-                    continuous_enabled = bool(
-                        self.recording_params
-                        and self.recording_params.enabled
-                        and self.recording_params.continuous_recording_enabled
-                    )
+                    continuous_enabled = recording_enabled(self)
                     if continuous_enabled:
                         try:
                             self._setup_recording_branch()
@@ -868,25 +851,7 @@ class GStreamerCapturePipelineMixin:
                                         raise RuntimeError(
                                             "Recording branch setup incomplete: recording_queue not linked")
                         except _RecordingFilesystemError as e:
-                            # Disable recording and rebuild pipeline without tee/recording_queue
-                            self._recording_disabled_due_to_fs = True
-                            try:
-                                if self.recording_params:
-                                    self.recording_params.enabled = False
-                                    self.recording_params.continuous_recording_enabled = False
-                            except Exception:
-                                pass
-                            try:
-                                src_key = tuple(self.source_names) if self.source_names else str(self.source_address)
-                            except Exception:
-                                src_key = str(self.source_address)
-                            if src_key not in self.__class__._recording_fs_error_logged:
-                                self.__class__._recording_fs_error_logged.add(src_key)
-                                self.logger.warning(
-                                    f"Recording disabled for {self.source_names} due to output path error: {e}. "
-                                    f"Video capture will continue without recording."
-                                )
-
+                            suspend_recording(self)
                             # Recreate pipeline without recording. NULL stays outside the lock.
                             stale_pipeline = self.pipeline
                             self.pipeline = None
@@ -927,7 +892,10 @@ class GStreamerCapturePipelineMixin:
 
                     # Finite sources can preroll synchronously, with a hard timeout.
                     # Recording branch must be fully set up before this point.
+                    if self.source_type == CaptureDeviceType.VideoFile:
+                        self._resume_file_before_play()
                     self._set_pipeline_playing(wait_for_async=True)
+                    self._recording_resume_ns = None
 
                 # Query duration for VideoFile
                 if self.source_type == CaptureDeviceType.VideoFile:
@@ -953,6 +921,11 @@ class GStreamerCapturePipelineMixin:
                 self._perf_pts_count = 0
                 self._perf_frame_buffer_full = 0
 
+        except _RecordingFilesystemError:
+            suspend_recording(self)
+            self._teardown_pipeline("recording_storage_unavailable", join_main_loop=False)
+            self._init_pipeline()
+            return
         except Exception as e:
             is_video_file = self.source_type == CaptureDeviceType.VideoFile
             uses_hardware_decoder = bool(
@@ -1155,7 +1128,14 @@ class GStreamerCapturePipelineMixin:
                     self.finished = True
                     self.is_working = False
             elif msg_type == Gst.MessageType.ERROR:
+                # A detached bus may still deliver errors from the previous pipeline.
+                if bus != self.bus or getattr(self, "_recording_rebuild_pending", False):
+                    return
                 err, debug = message.parse_error()
+                if recording_storage_error(self, err, debug):
+                    # GLib callbacks must never stop, relink or rebuild the live tee.
+                    suspend_recording(self, rebuild=True)
+                    return
                 err_str = str(err)
                 debug_str = str(debug)
 

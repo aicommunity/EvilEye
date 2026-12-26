@@ -9,6 +9,10 @@ from evileye.video_recorder.file_validator import FileValidator
 
 def get_disk_free_percent(path: str | os.PathLike) -> float:
     p = Path(path)
+    if not hasattr(os, "statvfs"):
+        from shutil import disk_usage
+        usage = disk_usage(p if p.exists() else p.parent)
+        return 100 * usage.free / max(1, usage.total)
     try:
         st = os.statvfs(str(p.resolve()))
     except Exception:

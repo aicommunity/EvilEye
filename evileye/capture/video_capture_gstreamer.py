@@ -59,7 +59,6 @@ class VideoCaptureGStreamer(
     GStreamerCaptureFramesMixin,
     VideoCaptureBase,
 ):
-    _recording_fs_error_logged = set()
 
     def __init__(self, config=None):
         super().__init__(plugin_config=config)
@@ -522,7 +521,7 @@ class VideoCaptureGStreamer(
                 and self.recording_params.enabled
                 and self.recording_params.continuous_recording_enabled
             )
-            if continuous_enabled:
+            if continuous_enabled and not self._recording_disabled_due_to_fs:
                 # Check if recording is integrated in pipeline (GStreamer) or separate (OpenCV)
                 is_gstreamer = 'gstreamer' in self.__class__.__name__.lower()
                 if is_gstreamer:

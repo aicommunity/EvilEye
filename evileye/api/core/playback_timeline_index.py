@@ -193,6 +193,11 @@ def _schedule_refresh(name: str, key: str, fn) -> None:
     threading.Thread(target=_job, name=name, daemon=True).start()
 
 
+def _present_segments(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Drop paths rotated out of a cached partition, even during SWR."""
+    return [row for row in rows or [] if not row.get("path") or os.path.isfile(row["path"])]
+
+
 def read_segment_index_if_fresh(date_folder: str) -> dict[str, list[dict[str, Any]]] | None:
     from evileye.api.core import playback_service as svc
 
@@ -205,7 +210,7 @@ def read_segment_index_if_fresh(date_folder: str) -> dict[str, list[dict[str, An
     by_camera = cached.get("by_camera") or {}
     if not isinstance(by_camera, dict):
         return None
-    return {str(k): list(v or []) for k, v in by_camera.items()}
+    return {str(k): _present_segments(v) for k, v in by_camera.items()}
 
 
 def read_segment_index_stale(date_folder: str) -> dict[str, list[dict[str, Any]]] | None:
@@ -220,7 +225,7 @@ def read_segment_index_stale(date_folder: str) -> dict[str, list[dict[str, Any]]
     by_camera = data.get("by_camera") or {}
     if not isinstance(by_camera, dict):
         return None
-    return {str(k): list(v or []) for k, v in by_camera.items()}
+    return {str(k): _present_segments(v) for k, v in by_camera.items()}
 
 
 def schedule_segment_index_refresh(date_folder: str, cameras: list[str] | None = None) -> None:
@@ -249,6 +254,7 @@ def upsert_segment_index_camera(
         "by_camera": {},
     }
     by_camera = existing.get("by_camera") if isinstance(existing.get("by_camera"), dict) else {}
+    by_camera = {cam: _present_segments(prev) for cam, prev in by_camera.items()}
     by_camera[camera] = rows
     payload = {
         "version": INDEX_VERSION,
@@ -287,7 +293,7 @@ def _rebuild_segment_index(
     existing = _read_json(index_path) or {}
     prev = existing.get("by_camera") if isinstance(existing.get("by_camera"), dict) else {}
     for cam, rows in prev.items():
-        by_camera[str(cam)] = list(rows or [])
+        by_camera[str(cam)] = _present_segments(rows)
 
     for cam in cam_list:
         try:
@@ -328,8 +334,8 @@ def ensure_segment_index(
         by_camera = cached.get("by_camera") or {}
         if isinstance(by_camera, dict):
             if cameras:
-                return {cam: list(by_camera.get(cam) or []) for cam in cameras if cam}
-            return {str(k): list(v or []) for k, v in by_camera.items()}
+                return {cam: _present_segments(by_camera.get(cam)) for cam in cameras if cam}
+            return {str(k): _present_segments(v) for k, v in by_camera.items()}
 
     stale = read_segment_index_stale(date_folder)
     if stale is not None:

@@ -137,8 +137,10 @@ def test_reconnect_skips_an_abandoned_release_event():
     assert capture._reconnect_release_done.is_set()
 
 
-def test_set_gst_state_null_bounded_returns_after_timeout_and_marks_abandoned():
+def test_set_gst_state_null_bounded_returns_after_timeout_and_marks_abandoned(monkeypatch):
     from evileye.capture import gstreamer_capture_pipeline as gst_pipeline
+
+    monkeypatch.setattr(gst_pipeline, "Gst", SimpleNamespace(State=SimpleNamespace(NULL="NULL"), SECOND=10**9))
 
     class _Pipeline(GStreamerCapturePipelineMixin):
         pass
@@ -172,8 +174,10 @@ def test_set_gst_state_null_bounded_returns_after_timeout_and_marks_abandoned():
     hung.set()
 
 
-def test_set_gst_state_null_bounded_orphans_when_finished_not_null():
+def test_set_gst_state_null_bounded_orphans_when_finished_not_null(monkeypatch):
     from evileye.capture import gstreamer_capture_pipeline as gst_pipeline
+
+    monkeypatch.setattr(gst_pipeline, "Gst", SimpleNamespace(State=SimpleNamespace(NULL="NULL"), SECOND=10**9))
 
     class _Pipeline(GStreamerCapturePipelineMixin):
         pass

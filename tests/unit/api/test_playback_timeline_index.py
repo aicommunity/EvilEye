@@ -11,6 +11,22 @@ from evileye.api.core import playback_timeline_index as idx
 from evileye.api.core.singleflight import SingleFlight
 
 
+def test_rotated_segment_disappears_even_from_stale_index(tmp_path, monkeypatch):
+    date = "2026-09-20"
+    folder = tmp_path / "Streams" / date / "Cam1"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr("evileye.api.core.playback_service.data_dir", lambda: tmp_path)
+    old = folder / "old.mp4"
+    young = folder / "young.mp4"
+    old.touch()
+    young.touch()
+    idx.upsert_segment_index_camera(date, "Cam1", [{"path": str(old)}, {"path": str(young)}])
+    old.unlink()
+    assert idx.read_segment_index_stale(date)["Cam1"] == [{"path": str(young)}]
+    idx.upsert_segment_index_camera(date, "Cam2", [])
+    assert idx.read_segment_index_if_fresh(date)["Cam1"] == [{"path": str(young)}]
+
+
 def test_today_rebuild_sec_is_five_minutes():
     assert idx.TODAY_REBUILD_SEC == 300.0
 
@@ -57,7 +73,7 @@ def test_segment_index_roundtrip(tmp_path, monkeypatch):
     date = "2026-08-17"
     streams = tmp_path / "Streams" / date / "Cam1"
     streams.mkdir(parents=True)
-    # empty day — index should still write
+    (streams / "Cam1_x.mp4").touch()
     monkeypatch.setattr(
         "evileye.api.core.playback_service.data_dir",
         lambda: tmp_path,

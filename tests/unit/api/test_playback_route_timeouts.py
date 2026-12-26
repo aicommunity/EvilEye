@@ -69,6 +69,7 @@ def test_playback_segments_timeout_serves_stale(tmp_path, monkeypatch):
     date = "2026-08-17"
     streams = tmp_path / "Streams" / date / "Cam1"
     streams.mkdir(parents=True)
+    (streams / "p.mp4").touch()
     index_path = streams.parent / "_timeline_segments.json"
     index_path.write_text(
         json.dumps(
@@ -80,7 +81,7 @@ def test_playback_segments_timeout_serves_stale(tmp_path, monkeypatch):
                 "by_camera": {
                     "Cam1": [
                         {
-                            "path": "p.mp4",
+                            "path": str(streams / "p.mp4"),
                             "start_ts": 10.0,
                             "end_ts": 20.0,
                             "camera": "Cam1",

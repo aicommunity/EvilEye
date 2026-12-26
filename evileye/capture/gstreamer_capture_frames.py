@@ -21,6 +21,7 @@ from .gstreamer_capture_common import (
     threading,
     time,
 )
+from .gstreamer_capture_recording import needs_recording_rebuild
 
 
 class GStreamerCaptureFramesMixin:
@@ -85,6 +86,21 @@ class GStreamerCaptureFramesMixin:
         Monitor pipeline state and reconnect if needed (similar to OpenCV reconnect logic).
         """
         while self.run_flag and not self.stop_event.is_set():
+            if (self.is_inited and self.pipeline is not None and not self._reconnecting
+                    and needs_recording_rebuild(self, live=self.source_type != CaptureDeviceType.VideoFile)):
+                # The existing reconnect lifecycle owns teardown, timeouts and init.
+                if self.source_type == CaptureDeviceType.VideoFile:
+                    # A splitmux failure can arrive while finalizing the last
+                    # fragment. Reopening from zero would repeat every event.
+                    resume = getattr(self, "_recording_next_file_ns", None)
+                    at_end = self.video_duration and resume and resume >= self.video_duration * 1e6 - 1
+                    if not self.loop_play and (self.finished or at_end):
+                        self.finished = True
+                        self.is_working = False
+                        return
+                    self._recording_resume_ns = None if at_end else resume
+                self.is_inited = False
+                self.is_working = False
             if not self.is_inited or self.pipeline is None:
                 # Check if reconnection is already in progress (for both IP cameras and video files)
                 if self._reconnecting:
@@ -750,6 +766,9 @@ class GStreamerCaptureFramesMixin:
                 buffer = sample.get_buffer()
                 # For video files, we need frame metadata; for live sources, it's optional
                 if self.source_type == CaptureDeviceType.VideoFile:
+                    if self._recording_queue_elem is not None or getattr(self, "_recording_skip_before", None):
+                        if not self._file_sample_after_restart(sample, buffer):
+                            return Gst.FlowReturn.OK
                     current_video_frame, current_video_position = self._process_gstreamer_frame_metadata(buffer,
                                                                                                          frame_data)
                 else:
@@ -926,6 +945,22 @@ class GStreamerCaptureFramesMixin:
         except Exception as e:
             self.logger.error(f"Error processing frame: {e}")
             return Gst.FlowReturn.ERROR
+
+    def _file_sample_after_restart(self, sample, buffer) -> bool:
+        """Track media time, accounting for an MP4's nonzero first PTS."""
+        if buffer is None or buffer.pts == Gst.CLOCK_TIME_NONE:
+            return True
+        position = sample.get_segment().to_stream_time(Gst.Format.TIME, buffer.pts)
+        if position == Gst.CLOCK_TIME_NONE:
+            return True
+        before = getattr(self, "_recording_skip_before", None)
+        if before is not None:
+            if position + 1 < before:
+                return False
+            self._recording_skip_before = None
+        duration = buffer.duration
+        self._recording_next_file_ns = position + (duration if 0 < duration < Gst.CLOCK_TIME_NONE else 1)
+        return True
 
     def _process_gstreamer_frame_metadata(self, buffer, frame_data: np.ndarray) -> tuple[int | None, float | None]:
         """Process frame metadata for GStreamer (video position, frame number).

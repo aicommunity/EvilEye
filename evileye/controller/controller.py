@@ -1180,6 +1180,7 @@ class Controller(ControllerProcessingMixin):
         components = {}
         providers = (
             ("pipeline", getattr(self, "pipeline", None)),
+            ("storage", getattr(self, "storage_monitor", None)),
             ("objects_handler", getattr(self, "obj_handler", None)),
             ("events_controller", getattr(self, "events_detectors_controller", None)),
             ("events_processor", getattr(self, "events_processor", None)),
@@ -1544,6 +1545,23 @@ class Controller(ControllerProcessingMixin):
             )
         self._events_service.initialize_events_stack(**stack_kwargs)
 
+    def _configure_storage(self, params: dict) -> None:
+        from evileye.core.storage_monitor import StorageMonitor
+        from evileye.core.stream_retention import storage_settings
+
+        old = getattr(self, "storage_monitor", None)
+        if old is not None:
+            old.stop()
+        self.storage_monitor = None
+        root, cfg = storage_settings(params)
+        monitor = StorageMonitor(str(root), cfg)
+        # Verify the mount before any recorder can create a fallback directory
+        # on the system partition. A full disk is a degraded state, not a bad mount.
+        status = monitor.preflight()
+        if not status["writable"]:
+            self.logger.warning("Archive unavailable at startup: %s (%s)", root, status)
+        self.storage_monitor = monitor
+
     def init(self, params):
         self.params = params
         # Сохраняем исходный конфиг для правил частичного сохранения
@@ -1602,6 +1620,7 @@ class Controller(ControllerProcessingMixin):
             self._stream_publish_fps = float(server_cfg.get("publish_fps", self._stream_publish_fps) or 0.0)
 
         self._load_credentials()
+        self._configure_storage(self.params)
 
         pipeline_params = self.params.get("pipeline", {})
         if self._config_service is not None:
@@ -1942,21 +1961,6 @@ class Controller(ControllerProcessingMixin):
             # Set empty database config when database is disabled
             self.params['database'] = {}
 
-        # Initialize storage monitor (enabled by default)
-        try:
-            from evileye.core.storage_monitor import StorageMonitor
-            storage_monitor_config = self.params.get('storage_monitor', {})
-            # Ensure enabled by default if not explicitly set
-            if not storage_monitor_config or 'enabled' not in storage_monitor_config:
-                if not storage_monitor_config:
-                    storage_monitor_config = {}
-                storage_monitor_config['enabled'] = True
-            # Get image_dir from database config or use default
-            image_dir = self.params.get('database', {}).get('image_dir', 'EvilEyeData')
-            self.storage_monitor = StorageMonitor(image_dir, storage_monitor_config)
-        except Exception as e:
-            self.logger.warning(f"Failed to initialize storage monitor: {e}", exc_info=True)
-            self.storage_monitor = None
 
         # Collect visualizer params with safe fallback
         vis_params = None

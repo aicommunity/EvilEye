@@ -5,7 +5,7 @@ import glob
 import json
 import os
 import re
-import struct
+from evileye.video_recorder.mp4_metadata import _mp4_duration_sec, _MP4_DURATION_CACHE as _MP4_DURATION_CACHE
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -144,7 +144,6 @@ def _secure_under(base: Path, candidate: Path) -> Path:
 
 _DEFAULT_SEGMENT_LENGTH_SEC = 300.0
 _DURATION_CACHE: dict[str, tuple[float, float]] = {}
-_MP4_DURATION_CACHE: dict[str, tuple[float, float | None]] = {}
 _MP4_PLAYABLE_CACHE: dict[str, tuple[float, bool]] = {}
 _SEGMENT_LENGTH_CACHE: tuple[str, float, float] | None = None
 
@@ -239,102 +238,6 @@ def _file_mtime(path: str) -> float | None:
         return None
 
 
-def _read_mp4_box_header(fh, file_size: int) -> tuple[int, bytes, int] | None:
-    pos = fh.tell()
-    if pos + 8 > file_size:
-        return None
-    header = fh.read(8)
-    if len(header) < 8:
-        return None
-    size, typ = struct.unpack(">I4s", header)
-    hdr_len = 8
-    if size == 1:
-        wide = fh.read(8)
-        if len(wide) < 8:
-            return None
-        size = struct.unpack(">Q", wide)[0]
-        hdr_len = 16
-    elif size == 0:
-        size = file_size - pos
-    if size < hdr_len:
-        return None
-    return size, typ, hdr_len
-
-
-def _parse_mvhd_duration(payload: bytes) -> float | None:
-    if len(payload) < 20:
-        return None
-    version = payload[0]
-    try:
-        if version == 1:
-            if len(payload) < 32:
-                return None
-            timescale = struct.unpack(">I", payload[20:24])[0]
-            duration = struct.unpack(">Q", payload[24:32])[0]
-        else:
-            timescale = struct.unpack(">I", payload[12:16])[0]
-            duration = struct.unpack(">I", payload[16:20])[0]
-    except struct.error:
-        return None
-    if timescale <= 0 or duration <= 0:
-        return None
-    return duration / float(timescale)
-
-
-def _mp4_duration_sec(path: str) -> float | None:
-    """Read movie duration from ``mvhd`` without decoding frames.
-
-    Closed splitmux parts have ``moov``; in-progress files often do not.
-    Result is cached by mtime.
-    """
-    max_boxes = 4096
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    cached = _MP4_DURATION_CACHE.get(path)
-    if cached and cached[0] == st.st_mtime:
-        return cached[1]
-
-    duration: float | None = None
-    try:
-        with open(path, "rb") as fh:
-            file_size = st.st_size
-            stack: list[int] = [file_size]
-            box_count = 0
-            while True:
-                pos = fh.tell()
-                limit = stack[-1] if stack else file_size
-                if pos + 8 > limit:
-                    if len(stack) <= 1:
-                        break
-                    fh.seek(stack.pop())
-                    continue
-                parsed = _read_mp4_box_header(fh, file_size)
-                if parsed is None:
-                    break
-                size, typ, hdr_len = parsed
-                if size < hdr_len:
-                    break
-                box_count += 1
-                if box_count > max_boxes:
-                    break
-                payload_end = pos + size
-                if payload_end > file_size or payload_end < pos:
-                    break
-                if typ == b"mvhd":
-                    payload = fh.read(min(40, size - hdr_len))
-                    duration = _parse_mvhd_duration(payload)
-                    break
-                if typ == b"moov":
-                    stack.append(payload_end)
-                    continue
-                fh.seek(payload_end)
-    except OSError:
-        duration = None
-
-    _MP4_DURATION_CACHE[path] = (st.st_mtime, duration)
-    return duration
 
 
 def _mp4_has_moov_atom(path: str) -> bool:
@@ -477,7 +380,13 @@ def _resolve_segment_starts(
                 if mtime_start is not None and (nominal - mtime_start) > drift:
                     out.append((path, mtime_start))
                 else:
-                    out.append((path, session_start))
+                    # A splitmux sidecar anchors the *session*. Rotation or a windowed
+                    # query can leave a single high-index part. Legacy per-file
+                    # timestamps without a sidecar still describe the file itself.
+                    if idx and read_session_sidecar_for_segment(path):
+                        out.append((path, nominal))
+                    else:
+                        out.append((path, session_start))
             continue
         ordered = sorted(items, key=lambda item: (item[1] if item[1] is not None else 0, item[0]))
         start = session_start

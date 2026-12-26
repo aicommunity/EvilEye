@@ -17,6 +17,7 @@ import { PageHeader } from '../../components/ui/PageHeader';
 import { useToast } from '../../components/ui/Toast';
 import { useAuth } from '../../auth/AuthContext';
 import { useI18n } from '../../i18n';
+import { ArchiveStatus } from './ArchiveStatus';
 import {
   configStudioHref,
   inferConfigNameFromJob,
@@ -387,6 +388,7 @@ export function RunsPage() {
                   </Badge>
                   <span>{t('runs.runtimeComponents', { count: Object.keys(runtimeStats.components).length })}</span>
                 </div>
+                <ArchiveStatus snapshot={runtimeStats.components.storage} />
                 <details style={{ marginTop: '0.5rem' }}>
                   <summary>{t('runs.runtimeDetails')}</summary>
                   <pre

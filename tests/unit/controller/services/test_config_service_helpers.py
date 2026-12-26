@@ -23,6 +23,25 @@ def test_propagate_record_config_sets_out_dir():
     assert record.get("continuous_recording_enabled") is True
 
 
+def test_gst_mount_is_preserved_without_creating_fallback_directories(tmp_path):
+    pipeline = {"sources": [{"type": "VideoCaptureGStreamer"}, {
+        "type": "VideoCaptureGStreamer", "record": {"out_dir": str(tmp_path / "other")},
+    }]}
+    archive = tmp_path / "missing-mount" / "data"
+    params = {
+        "database": {"image_dir": str(tmp_path / "journal")},
+        "record": {"enabled": True, "continuous_recording_enabled": True, "allow_custom_out_dir": True,
+                   "out_dir": str(archive)},
+        "storage_monitor": {"required_mount": str(archive.parent)},
+    }
+    ConfigurationService().propagate_record_config_to_sources(pipeline, params)
+    first, other = pipeline["sources"]
+    assert first["record"]["required_mount"] == str(archive.parent)
+    assert first["record"]["enabled"] and first["record"]["continuous_recording_enabled"]
+    assert "required_mount" not in other["record"]
+    assert not archive.parent.exists()
+
+
 def test_propagate_record_respects_enabled_sources_dict():
     svc = ConfigurationService()
     pipeline_params = {
