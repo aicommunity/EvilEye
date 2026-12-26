@@ -242,12 +242,16 @@ if action == "inspect":
     sys.exit(0)
 deadline = time.monotonic() + 2100
 first = None
+sizes = {}
 while time.monotonic() < deadline:
     new = opened(p)
     if new.keys() == old.keys():
         changed = [new[k] != old[k] for k in old]
         if any(changed) and first is None:
             first = time.monotonic()
+        for k, path in new.items():
+            if path != old[k] and path not in sizes:
+                sizes[path] = path.stat().st_size
         if all(changed):
             break
     time.sleep(1)
@@ -255,13 +259,16 @@ else:
     raise SystemExit("rotation timeout")
 for path in old.values():
     verify_closed(path)
-sizes = {f: f.stat().st_size for f in new.values()}
-time.sleep(3)
-require(all(f.stat().st_size > n for f, n in sizes.items()), "a new stream is not growing")
+# The recorder on Data8 can buffer approximately 20 s between writes.
+# Compare each file with its own first observed size, also during decoding.
+growth_deadline = min(deadline, first + 45)
+while not all(path.stat().st_size > sizes[path] for path in new.values()):
+    require(time.monotonic() < growth_deadline, "a new stream is not growing")
+    time.sleep(1)
 require(pipeline() == p and opened(p) == new, "pipeline or files changed")
 print("three new segments growing", flush=True)
 if action == "rotate-stop":
-    require(time.monotonic() - first < 30, "rotation too spread out")
+    require(time.monotonic() - first < 45, "rotation too spread out")
     signal.pidfd_send_signal(fd, signal.SIGTERM)
     print("SIGTERM sent only to", p.name)
 PY
@@ -274,7 +281,7 @@ ee_owner inspect
 
 ## 3. Окно остановки
 
-Остановить только таймеры, дождаться выхода ранее начатых проверок. Если какая-либо проверка зависла или идёт рестарт, прервать процедуру и выяснить причину. Не останавливать наугад фоновые единицы с `KillMode=process`. При наличии только штатной нагрузки выполнить адресную остановку. Планировать эту команду к концу 30-минутного сегмента. Функция ждёт ротации до 35 минут. При рассинхронизации более 30 секунд вместе с проверками сигнал не посылается.
+Остановить только таймеры, дождаться выхода ранее начатых проверок. Если какая-либо проверка зависла или идёт рестарт, прервать процедуру и выяснить причину. Не останавливать наугад фоновые единицы с `KillMode=process`. При наличии только штатной нагрузки выполнить адресную остановку. Планировать эту команду к концу 30-минутного сегмента. Функция ждёт ротации до 35 минут. На этом узле рост трёх файлов наблюдался за 20 секунд, поскольку запись идёт порциями. Если за 45 секунд с первой ротации не успели подтвердить рост и декодирование всех трёх потоков, сигнал не посылается.
 
 ~~~bash
 ee_pause
