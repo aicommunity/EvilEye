@@ -1280,7 +1280,7 @@ class GStreamerCaptureFramesMixin:
                         break
         else:
             # For single stream, create a copy of last_frame (like OpenCV does)
-            # This prevents race condition when old frame memory is freed in _store_frame
+            # Keep downstream image edits independent from the latest capture.
             last_frame_ref = None
             image_ref = None
             frame_id = None

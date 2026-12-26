@@ -1,13 +1,39 @@
 import time
+from collections import deque
+from queue import Queue
 from threading import Event, Lock, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from evileye.capture.constants import CaptureConstants
 from evileye.capture.gstreamer_capture_frames import GStreamerCaptureFramesMixin
-from evileye.capture.gstreamer_capture_pipeline import GStreamerCapturePipelineMixin
+from evileye.capture.gstreamer_capture_pipeline import GStreamerCapturePipelineMixin, _drop_capture_references
 from evileye.capture.video_capture_base import VideoCaptureBase
 from evileye.capture.video_capture_gstreamer import VideoCaptureGStreamer
+
+
+def test_reconnect_releases_split_frames_without_invalidating_detector_queue():
+    # Split capture shares the first frame with last_frame and the downstream queue.
+    published = SimpleNamespace(image=object())
+    pending = SimpleNamespace(image=object())
+    capture = SimpleNamespace(last_frame=published, frame_buffer=Queue())
+    capture.frame_buffer.put_nowait(pending)
+    original = (published.image, pending.image)
+    _drop_capture_references(capture)
+    assert capture.frame_buffer.empty() and capture.last_frame is None
+    assert (published.image, pending.image) == original
+
+
+def test_replacing_single_or_split_frames_keeps_subscriber_images():
+    capture = SimpleNamespace(frame_lock=Lock(), frame_buffer=Queue(maxsize=1),
+                              _frame_buffer_deque=deque(), _perf_frame_buffer_full=0)
+    first = SimpleNamespace(image=object(), frame_id=1)
+    second = SimpleNamespace(image=object(), frame_id=2)
+    image = first.image
+    for split in (False, True):
+        GStreamerCaptureFramesMixin._store_frame(capture, first, is_split=split)
+        GStreamerCaptureFramesMixin._store_frame(capture, second, is_split=split)
+        assert first.image is image
 
 
 def _capture():

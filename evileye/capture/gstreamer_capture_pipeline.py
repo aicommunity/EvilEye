@@ -51,7 +51,7 @@ _orphan_log = logging.getLogger(__name__)
 
 def _drop_capture_references(capture) -> None:
     """Caller holds frame_lock. A split frame may already be queued for inference."""
-    while True:
+    while not capture.frame_buffer.empty():
         try:
             capture.frame_buffer.get_nowait()
         except Empty:
