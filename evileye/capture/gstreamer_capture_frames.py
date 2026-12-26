@@ -1226,11 +1226,8 @@ class GStreamerCaptureFramesMixin:
                     max_removals = max(1, buffer_size // 2)  # Remove up to 50% of buffer
                     while frames_removed < max_removals:
                         try:
-                            old_frame = self.frame_buffer.get_nowait()
-                            # Explicitly free memory from old frame
-                            if old_frame is not None:
-                                old_frame.image = None
-                            old_frame = None
+                            # Subscribers may still hold this frame.
+                            self.frame_buffer.get_nowait()
                             frames_removed += 1
                         except Empty:
                             break
@@ -1243,14 +1240,8 @@ class GStreamerCaptureFramesMixin:
                         self.logger.debug(
                             f"Frame buffer still full after clearing {frames_removed} frames, dropping frame for source {capture_image.source_id}")
             else:
-                # For single stream, store as last_frame
-                # Free memory from old last_frame AFTER storing new one
-                # Since get_frames_impl now creates copies, it's safe to free old frame
-                old_last_frame = self.last_frame
+                # Replace only our reference, never mutate a subscriber's frame.
                 self.last_frame = capture_image
-                # Free old frame memory (safe now because get_frames_impl creates copies)
-                if old_last_frame is not None:
-                    old_last_frame.image = None
             # frame_id_counter is incremented once in _on_new_sample, where the
             # frame_id for this frame is allocated. The second increment here
             # made frame_ids skip values (0,2,4...) and distorted per-frame

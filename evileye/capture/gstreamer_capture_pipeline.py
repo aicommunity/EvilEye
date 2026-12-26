@@ -49,6 +49,16 @@ _orphan_reaper_thread: threading.Thread | None = None
 _orphan_log = logging.getLogger(__name__)
 
 
+def _drop_capture_references(capture) -> None:
+    """Caller holds frame_lock. A split frame may already be queued for inference."""
+    while True:
+        try:
+            capture.frame_buffer.get_nowait()
+        except Empty:
+            break
+    capture.last_frame = None
+
+
 class GStreamerCapturePipelineMixin:
     @staticmethod
     def _orphan_gst_native(*objects) -> None:
@@ -1035,19 +1045,7 @@ class GStreamerCapturePipelineMixin:
                                 # Drop python-side frames immediately.
                                 try:
                                     with self.frame_lock:
-                                        while not self.frame_buffer.empty():
-                                            try:
-                                                frame = self.frame_buffer.get_nowait()
-                                                if frame is not None:
-                                                    frame.image = None
-                                            except Empty:
-                                                break
-                                        if self.last_frame is not None:
-                                            try:
-                                                self.last_frame.image = None
-                                            except Exception:
-                                                pass
-                                            self.last_frame = None
+                                        _drop_capture_references(self)
                                 except Exception:
                                     pass
 
@@ -1570,19 +1568,7 @@ class GStreamerCapturePipelineMixin:
         if self._generation_is_current(generation):
             try:
                 with self.frame_lock:
-                    while not self.frame_buffer.empty():
-                        try:
-                            frame = self.frame_buffer.get_nowait()
-                            if frame is not None:
-                                frame.image = None
-                        except Empty:
-                            break
-                    if self.last_frame is not None:
-                        try:
-                            self.last_frame.image = None
-                        except Exception:
-                            pass
-                        self.last_frame = None
+                    _drop_capture_references(self)
                     self._fps_times.clear()
             except Exception:
                 pass
