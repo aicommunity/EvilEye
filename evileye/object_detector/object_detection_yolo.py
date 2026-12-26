@@ -115,6 +115,9 @@ class ObjectDetectorYolo(ModelBasedDetectorBase):
             self._plugin_model_runtime.classes = (
                 list(self._plugin_class_filter or [])
             )
+            warmup = getattr(self._plugin_model_runtime, "warmup", None)
+            if context is not None and config.get("warmup_on_start", True) and callable(warmup):
+                warmup()
         self.model_class_mapping = dict(self._plugin_class_mapping)
         return {"frame_counts": {}}
 

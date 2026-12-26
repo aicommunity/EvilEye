@@ -51,13 +51,13 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
             "connection_generations": {},
         }
         self._plugin_state = state
+        if context is not None and state["config"].get("warmup_on_start", True) and cfg.with_reid:
+            for encoder in self._ensure_plugin_encoders(state):
+                encoder.warmup()
         return state
 
-    def _plugin_tracker_for_source(self, state, source_id):
-        tracker = state["trackers"].get(source_id)
-        if tracker is not None:
-            return tracker
-
+    @staticmethod
+    def _ensure_plugin_encoders(state):
         encoders = state["encoders"]
         if state["cfg"].with_reid and encoders is None:
             import os
@@ -76,7 +76,14 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
                     f"'{model_path}': {exc}"
                 ) from exc
             state["encoders"] = encoders
+        return encoders
 
+    def _plugin_tracker_for_source(self, state, source_id):
+        tracker = state["trackers"].get(source_id)
+        if tracker is not None:
+            return tracker
+
+        encoders = self._ensure_plugin_encoders(state)
         tracker = BOTSORT(state["cfg"], encoders, frame_rate=state["fps"])
         state["trackers"][source_id] = tracker
         return tracker

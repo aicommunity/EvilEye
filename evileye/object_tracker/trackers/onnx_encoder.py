@@ -6,13 +6,47 @@ import albumentations as A
 from albumentations.pytorch import ToTensorV2
 from .track_encoder import TrackEncoder
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
 import requests
 import subprocess
 import sys
 from tqdm import tqdm
+from ...core.filelock import with_file_lock
 from ...core.logger import get_module_logger
 
 url = "https://github.com/aicommunity/EvilEye/releases/download/dev/osnet_ain_x1_0_M.onnx"
+
+
+def _ensure_model(path: Path) -> None:
+    """Concurrent workers must never load a partial OSNet file."""
+    if path.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with with_file_lock(path):
+        if path.is_file():
+            return
+        with requests.get(url, stream=True, timeout=(5, 15)) as response:
+            response.raise_for_status()
+            size = int(response.headers.get("content-length", 0))
+            temp = None
+            try:
+                with NamedTemporaryFile(dir=path.parent, delete=False, suffix=".part") as output, tqdm(
+                    total=size, unit="B", unit_scale=True, desc="Загрузка", ncols=80
+                ) as progress:
+                    temp = Path(output.name)
+                    for chunk in response.iter_content(chunk_size=65536):
+                        if chunk:
+                            output.write(chunk)
+                            progress.update(len(chunk))
+                    if not output.tell() or (size and not response.headers.get("content-encoding")
+                                            and output.tell() != size):
+                        raise OSError("Incomplete OSNet model")
+                temp.replace(path)
+            finally:
+                if temp is not None:
+                    temp.unlink(missing_ok=True)
 
 
 class OnnxEncoder(TrackEncoder):
@@ -25,25 +59,7 @@ class OnnxEncoder(TrackEncoder):
         if not os.path.isabs(model_path_resolved):
             model_path_resolved = os.path.join(os.getcwd(), model_path_resolved)
 
-        if not os.path.exists(model_path_resolved):
-            # Create directory if it doesn't exist and path is not just filename
-            dirname = os.path.dirname(model_path_resolved)
-            if dirname:
-                os.makedirs(dirname, exist_ok=True)
-            self.logger.info(f"File not found. Downloading to {model_path_resolved}...")
-            response = requests.get(url, stream=True)
-            response.raise_for_status()
-            total_size = int(response.headers.get('content-length', 0))
-            block_size = 8192
-
-            with open(model_path_resolved, "wb") as f, tqdm(
-                    total=total_size, unit='B', unit_scale=True, desc="Загрузка", ncols=80
-            ) as pbar:
-                for chunk in response.iter_content(chunk_size=block_size):
-                    if chunk:
-                        f.write(chunk)
-                        pbar.update(len(chunk))
-            self.logger.info("Download successful")
+        _ensure_model(Path(model_path_resolved))
 
         providers = self._select_working_providers(model_path_resolved)
         if not providers:
@@ -110,6 +126,11 @@ class OnnxEncoder(TrackEncoder):
         details = stderr or stdout or f"exit_code={result.returncode}"
         self.logger.debug("ONNX provider %s is unavailable: %s", provider, details)
         return False
+
+    def warmup(self) -> None:
+        """Run one private crop without creating tracker IDs or emitting events."""
+        self.inference(np.zeros((256, 128, 3), dtype=np.uint8),
+                       np.array([[64, 128, 128, 256]], dtype=np.float32))
 
     def inference(self, img: np.ndarray, dets: np.ndarray) -> np.ndarray:
         """inference encoder and get features for each object
