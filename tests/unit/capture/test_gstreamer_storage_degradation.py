@@ -1,5 +1,7 @@
 import errno
+import sys
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +11,8 @@ from evileye.capture import gstreamer_capture_frames as frames
 from evileye.capture import gstreamer_capture_pipeline as pipeline
 from evileye.capture import gstreamer_capture_recording as recording
 from evileye.capture.video_capture_base import CaptureDeviceType
+from evileye.video_recorder.continuous_recorder_gst import _ArchiveMount
+from evileye.video_recorder.recording_params import RecordingParams
 
 
 class Capture(pipeline.GStreamerCapturePipelineMixin, recording.GStreamerCaptureRecordingMixin):
@@ -87,6 +91,46 @@ def test_recovery_rechecks_mount_after_teardown_and_backs_off(capture):
         capture.clock += delay
         recording.prepare_recording(capture)
         assert recording.recording_enabled(capture)
+
+
+def test_recording_options_keep_mount_through_overrides(tmp_path):
+    root = str(tmp_path / "mount")
+    cfg = {"out_dir": str(tmp_path / "mount/data"), "required_mount": root}
+    for data in (cfg, {"record": cfg}):
+        params = RecordingParams.from_config(data)
+        assert params.required_mount == root
+        assert params.merge_overrides({"segment_length_sec": 60}).required_mount == root
+
+
+def test_mount_check_stops_writing_even_without_a_gst_error(capture):
+    pin = Mock()
+    pin.current.side_effect = [True, False]
+    capture._gst_continuous_recorder._archive_mount = pin
+    assert not recording.needs_recording_rebuild(capture, live=True)
+    capture.clock += 1
+    assert not recording.needs_recording_rebuild(capture, live=True)
+    assert pin.current.call_count == 1
+    capture.clock += 1
+    assert recording.needs_recording_rebuild(capture, live=True)
+    assert not recording.recording_enabled(capture)
+    assert not recording.needs_recording_rebuild(capture, live=True)
+    assert capture.recording_params.enabled
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux /proc/self/fd semantics")
+def test_mount_pin_survives_path_replacement(tmp_path, monkeypatch):
+    mount = tmp_path / "mount"
+    original = tmp_path / "original"
+    mount.mkdir()
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == mount)
+    pin = _ArchiveMount(str(mount), mount / "archive")
+    assert pin.current()
+    mount.rename(original)
+    mount.mkdir()
+    assert not pin.current()
+    pin.root.mkdir()
+    assert (original / "archive").is_dir()
+    assert not (mount / "archive").exists()
 
 
 @pytest.mark.parametrize("error, debug", [

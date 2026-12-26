@@ -31,7 +31,8 @@ def _storage_ready(capture) -> bool:
     root = Path(capture.recording_params.out_dir or "EvilEyeData")
     record = (getattr(capture, "params", None) or {}).get("record") or {}
     try:
-        status = volume_status(root, record.get("required_mount"))
+        status = volume_status(root, getattr(capture.recording_params, "required_mount", None)
+                               or record.get("required_mount"))
         # A higher recovery threshold avoids flapping near the working reserve.
         recovering = getattr(capture, "_recording_disabled_due_to_fs", False)
         floor = _MIN_FREE_BYTES * (2 if recovering else 1)
@@ -84,7 +85,18 @@ def needs_recording_rebuild(capture, *, live: bool) -> bool:
     if getattr(capture, "_recording_rebuild_pending", False):
         capture._recording_rebuild_pending = False
         return True
-    if not live or not getattr(capture, "_recording_disabled_due_to_fs", False) or not _requested(capture):
+    if not getattr(capture, "_recording_disabled_due_to_fs", False):
+        # An already open file can keep accepting writes on a detached mount.
+        # Detect replacement even when no new fragment is due for many minutes.
+        recorder = getattr(capture, "_gst_continuous_recorder", None)
+        mount = getattr(recorder, "_archive_mount", None)
+        if mount is not None and time.monotonic() >= getattr(capture, "_recording_mount_check_at", 0):
+            capture._recording_mount_check_at = time.monotonic() + 2
+            if not mount.current():
+                suspend_recording(capture)
+                return True
+        return False
+    if not live or not _requested(capture):
         return False
     now = time.monotonic()
     if now < capture._recording_retry_at:

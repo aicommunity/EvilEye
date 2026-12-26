@@ -475,6 +475,7 @@ class VideoCaptureBase(EvilEyeBase):
             "min_free_space_pct": rp.min_free_space_pct,
             "min_file_size_kb": rp.min_file_size_kb,
             "out_dir": rp.out_dir,
+            "required_mount": getattr(rp, "required_mount", None),
             "filename_tmpl": rp.filename_tmpl,
             "validate_video_integrity": rp.validate_video_integrity,
             "video_validation_timeout": rp.video_validation_timeout,

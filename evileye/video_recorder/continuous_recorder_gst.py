@@ -5,9 +5,11 @@ from pathlib import Path
 from typing import Optional
 import datetime as _dt
 import os
+import sys
 import threading
 import time
 import atexit
+import weakref
 
 from evileye.core.logger import get_module_logger
 from evileye.video_recorder.recording_params import RecordingParams
@@ -16,6 +18,35 @@ from evileye.video_recorder.session_sidecar import (
     sidecar_path_from_splitmux_location,
     write_session_sidecar,
 )
+
+
+class _ArchiveMount:
+    """Keep splitmux opens on the selected Linux filesystem across lazy unmount.
+
+    The sink opens a filename *after* format-location returns. Checking a mount
+    before mkdir alone would leave a race and could write to the system disk.
+    """
+
+    def __init__(self, mount: str, root: Path) -> None:
+        self.path = Path(mount).resolve()
+        root = root.resolve()
+        if not self.path.is_mount() or not root.is_relative_to(self.path):
+            raise OSError("Required archive mount unavailable or outside recording path")
+        self.fd = os.open(self.path, os.O_DIRECTORY | os.O_PATH | os.O_NOFOLLOW)
+        # A detached splitmux may still finalize after capture teardown. Keep the
+        # descriptor until the native callbacks and their recorder are released.
+        close = weakref.finalize(self, os.close, self.fd)
+        pinned = Path("/proc/self/fd") / str(self.fd)
+        if not self.current() or not pinned.is_dir():
+            close()
+            raise OSError("Cannot pin the recording mount")
+        self.root = pinned / root.relative_to(self.path)
+
+    def current(self) -> bool:
+        try:
+            return self.path.is_mount() and os.path.samestat(self.path.stat(), os.fstat(self.fd))
+        except OSError:
+            return False
 
 
 @dataclass
@@ -119,6 +150,7 @@ class GstContinuousRecorder(VideoRecorderBase):
         self._camera_folder: str = "source"
         self._source_name: str = "source"
         self._streams_base: Optional[Path] = None
+        self._archive_mount: Optional[_ArchiveMount] = None
         try:
             GstContinuousRecorder._instances.add(self)
         except Exception:
@@ -207,6 +239,10 @@ class GstContinuousRecorder(VideoRecorderBase):
                 else (self.source.source_name if self.source else "source")
             )
             base_dir = Path(self.params.out_dir) if self.params.out_dir else Path("EvilEyeData")
+            mount = getattr(self.params, "required_mount", None)
+            self._archive_mount = _ArchiveMount(mount, base_dir) if mount and sys.platform == "linux" else None
+            if self._archive_mount is not None:
+                base_dir = self._archive_mount.root
             self._camera_folder = camera_folder
             self._source_name = self.source.source_name if self.source else camera_folder
             self._streams_base = base_dir / "Streams"
@@ -369,6 +405,9 @@ class GstContinuousRecorder(VideoRecorderBase):
             self.logger.exception("format-location failed for fragment=%s", fragment_id)
             if self._session_stem is not None:
                 return f"{self._session_stem}_{int(fragment_id):05d}.{self.params.container}"
+            if self._archive_mount is not None:
+                # Fail closed (an existing directory cannot be opened for writing).
+                return str(self._archive_mount.root)
             return f"recording_{int(fragment_id):05d}.{self.params.container}"
 
     def _attach_timestamp_guard(self, Gst, queue_before_mux):
