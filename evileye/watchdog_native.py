@@ -22,9 +22,9 @@ except ImportError:  # pragma: no cover
     psutil = None  # type: ignore
 
 LOG_STALE_SEC = int(os.environ.get("EVILEYE_WATCHDOG_LOG_STALE_SEC", "600"))
-RESTART_GRACE_SEC = int(os.environ.get("EVILEYE_WATCHDOG_GRACE_SEC", "900"))
-RESTART_BACKOFF_BASE = int(os.environ.get("EVILEYE_WATCHDOG_BACKOFF_BASE", "300"))
-RESTART_BACKOFF_MAX = int(os.environ.get("EVILEYE_WATCHDOG_BACKOFF_MAX", "3600"))
+RESTART_GRACE_SEC = int(os.getenv("EVILEYE_WATCHDOG_GRACE_SEC", os.getenv("RESTART_GRACE_SEC", "900")))
+RESTART_BACKOFF_BASE = int(os.getenv("EVILEYE_WATCHDOG_BACKOFF_BASE", os.getenv("RESTART_BACKOFF_BASE_SEC", "300")))
+RESTART_BACKOFF_MAX = int(os.getenv("EVILEYE_WATCHDOG_BACKOFF_MAX", os.getenv("RESTART_BACKOFF_MAX_SEC", "3600")))
 TASK_NAME = "EvilEyeWatchdog"
 MORNING_TASK_NAME = "EvilEyeMorningReport"
 
@@ -108,31 +108,40 @@ def _set_grace(mdir: Path) -> None:
     (mdir / ".restart_grace_until").write_text(str(time.time() + RESTART_GRACE_SEC), encoding="utf-8")
 
 
-def _backoff_blocked(mdir: Path) -> bool:
-    marker = mdir / ".restart_backoff"
-    if not marker.exists():
-        return False
+def restart_delay(streak: int) -> int:
+    """Saturate before exponentiation, including old four-digit Linux counters."""
+    limit = min(3600, max(1, RESTART_BACKOFF_MAX))
+    exponent = min(limit.bit_length(), max(0, streak - 1))
+    return min(limit, max(1, RESTART_BACKOFF_BASE) << exponent)
+
+
+def _read_backoff(marker: Path) -> tuple[int, float]:
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
-        until = float(data.get("until", 0))
-        return time.time() < until
-    except Exception:
-        return False
+        # Older host timers store a single integer, using mtime as the last attempt.
+        if isinstance(data, int) and data > 0:
+            return data, marker.stat().st_mtime + restart_delay(data)
+        if isinstance(data, dict):
+            return max(0, int(data["streak"])), float(data["until"])
+    except (OSError, KeyError, ValueError, TypeError, OverflowError):
+        pass
+    return 0, 0
+
+
+def _backoff_blocked(mdir: Path) -> bool:
+    return time.time() < _read_backoff(mdir / ".restart_backoff")[1]
 
 
 def _bump_backoff(mdir: Path) -> None:
     marker = mdir / ".restart_backoff"
-    streak = 1
-    if marker.exists():
-        try:
-            streak = int(json.loads(marker.read_text(encoding="utf-8")).get("streak", 0)) + 1
-        except Exception:
-            streak = 1
-    delay = min(RESTART_BACKOFF_MAX, RESTART_BACKOFF_BASE * (2 ** max(0, streak - 1)))
-    marker.write_text(
+    streak = _read_backoff(marker)[0] + 1
+    delay = restart_delay(streak)
+    tmp = marker.with_name(".restart_backoff.tmp")
+    tmp.write_text(
         json.dumps({"streak": streak, "until": time.time() + delay}, indent=2) + "\n",
         encoding="utf-8",
     )
+    tmp.replace(marker)
 
 
 def _reset_backoff(mdir: Path) -> None:
@@ -361,6 +370,10 @@ find_cli_and_child.last_ambiguous = False
 
 def health_check(*, config: str, root: Optional[Path] = None, do_restart: bool = True) -> dict[str, Any]:
     site = site_root(root)
+    if sys.platform.startswith("linux"):
+        from evileye.deploy_monitor.linux_watchdog import check
+
+        return check(site, config, do_restart=do_restart)
     mdir = _ensure_monitor(site)
     reasons: list[str] = []
     cli_pid, child_pid = find_cli_and_child(config)
@@ -431,6 +444,14 @@ def health_check(*, config: str, root: Optional[Path] = None, do_restart: bool =
 def restart_evileye(*, config: str, root: Optional[Path] = None, reason: str = "watchdog_restart") -> bool:
     site = site_root(root)
     mdir = _ensure_monitor(site)
+    if sys.platform.startswith("linux"):
+        from evileye.deploy_monitor.linux_watchdog import _scripts
+
+        env = dict(os.environ, CONFIG_NAME=config, DEPLOY_DIR=str(site), MONITOR_DIR=str(mdir))
+        proc = subprocess.run(
+            ["bash", str(_scripts(mdir) / "restart_evileye.sh"), reason], env=env, check=False
+        )
+        return proc.returncode == 0
     lock = mdir / ".restart_lock"
     if lock.exists():
         try:
@@ -490,7 +511,9 @@ def morning_report(*, root: Optional[Path] = None) -> Path:
     lines = [f"# EvilEye watchdog report {day}", ""]
     incidents = 0
     if journal.exists():
-        for raw in journal.read_text(encoding="utf-8").splitlines():
+        with journal.open(encoding="utf-8", errors="replace") as stream:
+            rows = [raw for raw in stream if day in raw]
+        for raw in rows:
             try:
                 row = json.loads(raw)
             except Exception:
@@ -498,9 +521,12 @@ def morning_report(*, root: Optional[Path] = None) -> Path:
             ts = str(row.get("timestamp") or "")
             if not ts.startswith(day):
                 continue
+            transition = row.get("transition")
+            if transition == "ongoing":
+                continue
             if row.get("status") == "incident":
                 incidents += 1
-            lines.append(f"- {ts}: {row.get('status')} — {row.get('reason')}")
+            lines.append(f"- {ts}: {transition or row.get('status')} — {row.get('reason')}")
     lines.insert(2, f"Incidents today: **{incidents}**")
     lines.insert(3, "")
     report.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -511,11 +537,10 @@ def morning_report(*, root: Optional[Path] = None) -> Path:
 def _monitor_install_timer_script(site: Path) -> Optional[Path]:
     """Locate install_timer.sh under site monitor or package assets."""
     site_script = site / "monitor" / "scripts" / "install_timer.sh"
-    if site_script.is_file():
-        return site_script
     candidates = [
         Path(__file__).resolve().parent / "deploy_monitor" / "scripts" / "install_timer.sh",
         Path(__file__).resolve().parents[1] / "deploy" / "monitor" / "scripts" / "install_timer.sh",
+        site_script,
     ]
     for candidate in candidates:
         if candidate.is_file():
@@ -546,7 +571,7 @@ def install_linux_systemd_watchdog(*, config: str, root: Optional[Path] = None, 
 
     # Ensure site has a copy of monitor scripts when we found the package path.
     site_script = site / "monitor" / "scripts" / "install_timer.sh"
-    if not site_script.is_file():
+    if script.resolve() != site_script.resolve():
         scripts_dst = site / "monitor" / "scripts"
         scripts_dst.mkdir(parents=True, exist_ok=True)
         for src in script.parent.glob("*.sh"):
@@ -558,6 +583,7 @@ def install_linux_systemd_watchdog(*, config: str, root: Optional[Path] = None, 
     env = os.environ.copy()
     env["DEPLOY_DIR"] = str(site)
     env["CONFIG_NAME"] = config_name
+    env["EVILEYE_WATCHDOG_PYTHON"] = sys.executable
     env.setdefault("SYNC_SCRIPTS", "0")
     proc = subprocess.run(
         ["bash", str(site_script)],
@@ -664,6 +690,31 @@ def install_watchdog(*, config: str, root: Optional[Path] = None, dry_run: bool 
 def uninstall_watchdog(*, root: Optional[Path] = None, dry_run: bool = False) -> bool:
     site = site_root(root)
     if dry_run:
+        return True
+    if sys.platform.startswith("linux"):
+        unit_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd" / "user"
+        names = ("evileye-watchdog", "evileye-event-health", "evileye-morning-report")
+        # The unit names are per-user. Never touch another site's installation.
+        installed = []
+        for name in names:
+            service = unit_dir / f"{name}.service"
+            timer = unit_dir / f"{name}.timer"
+            if not (service.exists() or timer.exists()):
+                continue
+            if (not service.is_file() or service.is_symlink() or timer.is_symlink()
+                    or f"WorkingDirectory={site}" not in service.read_text(encoding="utf-8").splitlines()):
+                raise RuntimeError(f"Cannot verify watchdog installation for {site}: {name}")
+            installed.append((service, timer))
+        for service, timer in installed:
+            if timer.exists():
+                subprocess.run(["systemctl", "--user", "disable", "--now", timer.name], check=True)
+            subprocess.run(["systemctl", "--user", "stop", service.name], check=True)
+        for service, timer in installed:
+            timer.unlink(missing_ok=True)
+            service.unlink(missing_ok=True)
+        if installed:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        (monitor_dir(site) / "watchdog_install.json").unlink(missing_ok=True)
         return True
     if sys.platform.startswith("win"):
         subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], check=False, capture_output=True)

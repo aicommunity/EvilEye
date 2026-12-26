@@ -11,72 +11,27 @@ MEMORY_JOURNAL="${MEMORY_JOURNAL:-$MONITOR_DIR/memory_journal.jsonl}"
 mkdir -p "$MONITOR_DIR"
 
 export DEPLOY_DIR MONITOR_DIR
-python3 - "$MEMORY_JOURNAL" "$CLI_PATTERN" "$CHILD_PATTERN" "$DEPLOY_DIR" <<'PY'
+cli_pid="$(find_cli_pid)"
+child_pid="$(find_child_pid)"
+main_log="$(latest_main_log)"
+"$WATCHDOG_PYTHON" - "$MEMORY_JOURNAL" "$cli_pid" "$child_pid" "$main_log" <<'PY'
 import json
-import os
 import re
-import subprocess
+import psutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-journal_path, cli_pattern, child_pattern, deploy_dir = sys.argv[1:5]
-
-
-def cmdline(pid: int) -> str:
-    try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-        return raw.decode(errors="replace")[:240]
-    except OSError:
-        return ""
-
-
-def pgrep(pattern: str, *, require_substr: str | None = None) -> list[int]:
-    """pgrep -f, then drop false positives (shells whose argv merely mentions the pattern)."""
-    try:
-        out = subprocess.check_output(["pgrep", "-f", pattern], text=True)
-    except subprocess.CalledProcessError:
-        return []
-    pids = [int(x) for x in out.split() if x.strip().isdigit()]
-    if not require_substr:
-        return pids
-    needle = require_substr.lower()
-    filtered: list[int] = []
-    for pid in pids:
-        cmd = cmdline(pid).lower()
-        # Real EvilEye processes are python …/process.py or …/evileye…, not bash wrappers.
-        if needle not in cmd:
-            continue
-        first = cmd.split(None, 1)[0] if cmd else ""
-        if first.endswith("bash") or "/bash" in first:
-            continue
-        if "cursor" in cmd and "sandbox" in cmd:
-            continue
-        filtered.append(pid)
-    return filtered
+journal_path, cli_arg, child_arg, log_path = sys.argv[1:5]
+cli_pid = int(cli_arg) if cli_arg else None
+child_pid = int(child_arg) if child_arg else None
 
 
 def children(pid: int) -> list[int]:
-    """All descendants via recursive pgrep -P."""
-    found: list[int] = []
-    stack = [pid]
-    seen: set[int] = set()
-    while stack:
-        cur = stack.pop()
-        if cur in seen:
-            continue
-        seen.add(cur)
-        try:
-            out = subprocess.check_output(["pgrep", "-P", str(cur)], text=True)
-        except subprocess.CalledProcessError:
-            continue
-        for x in out.split():
-            if not x.strip().isdigit():
-                continue
-            c = int(x)
-            found.append(c)
-            stack.append(c)
-    return found
+    try:
+        return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+    except psutil.Error:
+        return []
 
 
 def rss_pss_swap_kb(pid: int) -> tuple[int, int, int]:
@@ -128,23 +83,6 @@ def meminfo_kb() -> dict:
     return out
 
 
-cli_pids = pgrep(cli_pattern, require_substr="evileye")
-child_pids = pgrep(child_pattern, require_substr="process.py")
-# Prefer the largest RSS process.py — real main, not a tiny false match.
-def _rss_kb(pid: int) -> int:
-    try:
-        with open(f"/proc/{pid}/status", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1])
-    except OSError:
-        return 0
-    return 0
-
-
-cli_pid = cli_pids[0] if cli_pids else None
-child_pid = max(child_pids, key=_rss_kb) if child_pids else None
-
 roles = {
     "process_main": {"rss_kb": 0, "pss_kb": 0, "swap_kb": 0, "count": 0},
     "det_mp": {"rss_kb": 0, "pss_kb": 0, "swap_kb": 0, "count": 0},
@@ -165,9 +103,10 @@ if child_pid:
 # Best-effort role from latest main log worker starts
 pid_role: dict[int, str] = {}
 try:
-    logs = sorted(Path(deploy_dir).glob("logs/*_evileye_main.log"), key=lambda p: p.stat().st_mtime)
-    if logs:
-        text = logs[-1].read_text(encoding="utf-8", errors="replace")[-400_000:]
+    if log_path:
+        with Path(log_path).open('rb') as stream:
+            stream.seek(max(0, Path(log_path).stat().st_size - 400_000))
+            text = stream.read().decode(errors="replace")
         for m in re.finditer(r"evileye\.(det-mp-\d+) - INFO - start:\d+ - Started worker process pid=(\d+)", text):
             pid_role[int(m.group(2))] = "det_mp"
         for m in re.finditer(r"evileye\.(tracker-\d+) - INFO - start:\d+ - Started worker process pid=(\d+)", text):
@@ -187,13 +126,7 @@ for pid in sorted(tree_pids):
     rss, pss, swap = rss_pss_swap_kb(pid)
     if rss <= 0 and pss <= 0:
         continue
-    role = pid_role.get(pid)
-    if role is None:
-        cmd = cmdline(pid).lower()
-        if "spawn_main" in cmd:
-            role = "other"
-        else:
-            role = "other"
+    role = pid_role.get(pid, "other")
     bucket = roles.setdefault(role, {"rss_kb": 0, "pss_kb": 0, "swap_kb": 0, "count": 0})
     bucket["rss_kb"] += rss
     bucket["pss_kb"] += pss

@@ -13,7 +13,7 @@ REPORT_DATE="${1:-$(date +%F)}"
 REPORT_FILE="$MONITOR_DIR/reports/${REPORT_DATE}.md"
 MAIN_LOG="$(latest_main_log)"
 
-python3 - "$REPORT_DATE" "$REPORT_FILE" "$MAIN_LOG" <<'PY'
+"$WATCHDOG_PYTHON" - "$REPORT_DATE" "$REPORT_FILE" "$MAIN_LOG" <<'PY'
 import sys
 from pathlib import Path
 
@@ -31,14 +31,16 @@ extra = [
 ]
 
 if main_log and Path(main_log).exists():
-    log = Path(main_log).read_text(encoding="utf-8", errors="replace")
     ymd_compact = report_date.replace("-", "")
     ymd_dash = report_date
-    hits = [ln for ln in log.splitlines() if ymd_dash in ln or ymd_compact in ln]
+    with Path(main_log).open(encoding="utf-8", errors="replace") as stream:
+        hits = [ln for ln in stream if (ymd_dash in ln or ymd_compact in ln)
+                and any(token in ln for token in ("scheduled restart", "CUDA out of memory",
+                                                  "CudaOutOfMemoryError", "stopping scheduler loop", "ready"))]
     restart_hits = [ln for ln in hits if "scheduled restart" in ln]
     oom_hits = [ln for ln in hits if "CUDA out of memory" in ln or "CudaOutOfMemoryError" in ln]
     sched_stop = [ln for ln in hits if "stopping scheduler loop" in ln]
-    extra.append(f"- Log lines for {report_date}: {len(hits)}")
+    extra.append(f"- Matching diagnostic lines for {report_date}: {len(hits)}")
     extra.append(f"- Scheduled restart events: {len(restart_hits)}")
     extra.append(f"- CUDA OOM events: {len(oom_hits)}")
     extra.append(f"- Scheduler stop events: {len(sched_stop)}")

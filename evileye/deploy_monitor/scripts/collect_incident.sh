@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=common.sh
@@ -28,11 +29,12 @@ CHILD_PID="$(find_child_pid)"
 } >"$INCIDENT_DIR/summary.txt"
 
 {
-    echo "=== ps aux (evileye) ==="
-    ps aux 2>/dev/null | grep -E 'evileye|process\.py' | grep -v grep || true
-    echo
-    echo "=== pgrep ==="
-    pgrep -af 'evileye|process\.py' 2>/dev/null || true
+    # Do not archive unrelated processes or command-line secrets.
+    for pid in "$CLI_PID" "$CHILD_PID"; do
+        if [[ "$pid" =~ ^[0-9]+$ ]]; then
+            ps -p "$pid" -o pid,ppid,stat,etimes,rss,comm 2>/dev/null || true
+        fi
+    done
 } >"$INCIDENT_DIR/ps.txt"
 
 if [[ -n "$MAIN_LOG" && -f "$MAIN_LOG" ]]; then
