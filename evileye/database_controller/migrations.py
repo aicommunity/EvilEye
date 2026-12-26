@@ -6,31 +6,80 @@ Goal: keep DDL out of hot paths (adapters / GUI reads).
 
 from __future__ import annotations
 
-from typing import Iterable, Tuple, Optional
+from typing import Optional
 
 
 WRITE_RECEIPTS_DDL = """
-CREATE TABLE IF NOT EXISTS evileye_write_receipts (
-    operation_id uuid PRIMARY KEY,
-    result jsonb,
-    committed_at timestamptz NOT NULL DEFAULT now()
-)
+DO $receipts$
+BEGIN
+    -- Even CREATE TABLE IF NOT EXISTS requires schema CREATE privileges.
+    -- A DBA may have already provisioned the table for a restricted writer.
+    IF to_regclass('evileye_write_receipts') IS NULL THEN
+        CREATE TABLE IF NOT EXISTS evileye_write_receipts (
+            operation_id uuid PRIMARY KEY,
+            result jsonb,
+            committed_at timestamptz NOT NULL DEFAULT now()
+        );
+    END IF;
+END;
+$receipts$;
 """
 
 
-def _apply_alter_statements(db_controller, statements: Iterable[str]) -> None:
-    for stmt in statements:
-        db_controller.query(stmt, None)
+RENAME_LEGACY_FOV = """
+DO $rename$
+BEGIN
+    IF to_regclass('fov_events') IS NOT NULL
+       AND to_regclass('schedule_alarm_events') IS NULL THEN
+        ALTER TABLE fov_events RENAME TO schedule_alarm_events;
+    END IF;
+END;
+$rename$;
+"""
+
+_EVENT_COLUMNS = {
+    "zone_events": {"video_path_entered": "text", "video_path_left": "text"},
+    "schedule_alarm_events": {"video_path": "text", "video_path_lost": "text"},
+    "fov_events": {"video_path": "text", "video_path_lost": "text"},
+    "attribute_events": {
+        "preview_path_found": "text", "frame_path_found": "text",
+        "preview_path_finished": "text", "frame_path_finished": "text",
+        "video_path_found": "text", "video_path_finished": "text",
+        "class_id": "integer", "box_found": "real[]", "box_finished": "real[]",
+    },
+}
 
 
-def _align_event_id_sequence(db_controller, logger=None) -> None:
+def _upgrade_event_columns(query) -> None:
+    """Skip absent optional tables and avoid taking DDL locks on current ones."""
+    from psycopg2 import sql
+
+    existing = query(
+        "SELECT t.name, a.attname FROM unnest(%s::text[]) AS t(name) "
+        "JOIN pg_attribute a ON a.attrelid = to_regclass(t.name) "
+        "WHERE a.attnum > 0 AND NOT a.attisdropped", (list(_EVENT_COLUMNS),),
+    )
+    columns = {}
+    for table, field in existing or []:
+        columns.setdefault(table, set()).add(field)
+    for table, fields in columns.items():
+        for field, datatype in _EVENT_COLUMNS[table].items():
+            if field not in fields:
+                query(sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}").format(
+                    sql.Identifier(table), sql.Identifier(field), sql.SQL(datatype)
+                ), None)
+
+
+def _align_event_id_sequence(db_controller, logger=None, *, event_tables=None) -> None:
     """Advance event_id_seq past MAX(event_id) across the event tables."""
     from psycopg2 import sql
 
-    tables = [
+    run = (getattr(db_controller, "query_checked", db_controller.query)
+           if event_tables is not None else db_controller.query)
+    tables = event_tables if event_tables is not None else [
         name for name in (
-            "zone_events", "attribute_events", "cam_events",
-            "schedule_alarm_events", "alarm_events", "system_events",
+            "zone_events", "attribute_events", "camera_events", "cam_events",
+            "schedule_alarm_events", "fov_events", "alarm_events", "system_events",
         )
         if name in (getattr(db_controller, "tables", None) or {})
     ]
@@ -39,26 +88,22 @@ def _align_event_id_sequence(db_controller, logger=None) -> None:
         query = sql.SQL("SELECT COALESCE(MAX(event_id), 0) FROM {table}").format(
             table=sql.Identifier(table)
         )
-        try:
-            record = db_controller.query(query, None)
-        except Exception:
-            continue
+        record = run(query, None)
         if record and record[0] and record[0][0] is not None:
             try:
                 max_id = max(max_id, int(record[0][0]))
             except (TypeError, ValueError):
                 continue
-    try:
-        db_controller.query(
-            "SELECT setval('event_id_seq', %s, %s)",
-            (max_id, max_id > 0),
-        )
-    except Exception as exc:
-        if logger:
-            try:
-                logger.warning(f"event_id_seq alignment failed: {exc}")
-            except Exception:
-                pass
+    if max_id <= 0:
+        # A fresh sequence already returns 1. Empty tables must not rewind a
+        # sequence previously advanced by another writer or by archived events.
+        return
+    run(
+        "SELECT setval('event_id_seq', target.id, target.called) "
+        "FROM event_id_seq AS seq, (VALUES (%s::bigint, %s::boolean)) AS target(id, called) "
+        "WHERE target.id > seq.last_value OR (target.id = seq.last_value AND NOT seq.is_called)",
+        (max_id, True),
+    )
 
 
 def apply_startup_migrations(db_controller, logger: Optional[object] = None) -> None:
@@ -77,38 +122,15 @@ def apply_startup_migrations(db_controller, logger: Optional[object] = None) -> 
         # If controller doesn't support check properly, try anyway.
         pass
 
-    stmts: Tuple[str, ...] = (
-        WRITE_RECEIPTS_DDL,
-        # Rename legacy FOV events table if present
-        """
-        DO $$
+    try:
+        query = getattr(db_controller, "query_checked", db_controller.query)
+        query(WRITE_RECEIPTS_DDL, None)
+        query(RENAME_LEGACY_FOV, None)
+        _upgrade_event_columns(query)
+        query("""
+        DO $events$
         BEGIN
-          IF to_regclass('public.fov_events') IS NOT NULL
-             AND to_regclass('public.schedule_alarm_events') IS NULL THEN
-            ALTER TABLE fov_events RENAME TO schedule_alarm_events;
-          END IF;
-        END $$;
-        """,
-        # zone_events video fragments
-        "ALTER TABLE zone_events ADD COLUMN IF NOT EXISTS video_path_entered text;",
-        "ALTER TABLE zone_events ADD COLUMN IF NOT EXISTS video_path_left text;",
-        # schedule_alarm_events video fragments
-        "ALTER TABLE schedule_alarm_events ADD COLUMN IF NOT EXISTS video_path text;",
-        "ALTER TABLE schedule_alarm_events ADD COLUMN IF NOT EXISTS video_path_lost text;",
-        # legacy fov_events video fragments
-        "ALTER TABLE fov_events ADD COLUMN IF NOT EXISTS video_path text;",
-        "ALTER TABLE fov_events ADD COLUMN IF NOT EXISTS video_path_lost text;",
-        # attribute_events additional payload
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS preview_path_found text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS frame_path_found text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS preview_path_finished text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS frame_path_finished text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS video_path_found text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS video_path_finished text;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS class_id integer;",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS box_found real[];",
-        "ALTER TABLE attribute_events ADD COLUMN IF NOT EXISTS box_finished real[];",
-        """
+        IF to_regclass('alarm_events') IS NULL THEN
         CREATE TABLE IF NOT EXISTS alarm_events (
           event_id integer,
           alarm_id text PRIMARY KEY,
@@ -121,17 +143,26 @@ def apply_startup_migrations(db_controller, logger: Optional[object] = None) -> 
           project_id integer,
           job_id integer
         );
-        """,
-        "CREATE INDEX IF NOT EXISTS idx_alarm_events_time_stamp ON alarm_events (time_stamp);",
-        # TD-AUD-D1: race-free event-id allocation across concurrent
-        # instances. The sequence is advanced past the current MAX(event_id)
-        # below so existing rows keep their ids.
-        "CREATE SEQUENCE IF NOT EXISTS event_id_seq START 1;",
-    )
-
-    try:
-        _apply_alter_statements(db_controller, stmts)
-        _align_event_id_sequence(db_controller, logger)
+        END IF;
+        IF to_regclass('idx_alarm_events_time_stamp') IS NULL THEN
+            CREATE INDEX IF NOT EXISTS idx_alarm_events_time_stamp ON alarm_events (time_stamp);
+        END IF;
+        IF to_regclass('event_id_seq') IS NULL THEN
+            CREATE SEQUENCE IF NOT EXISTS event_id_seq START 1;
+        END IF;
+        END;
+        $events$;
+        """, None)
+        # Alarm tables may not be listed in the configuration, and legacy
+        # FOV tables may have been renamed. Look at the actual schema.
+        tables = query(
+            "SELECT t.name FROM unnest(%s::text[]) AS t(name) "
+            "JOIN pg_attribute a ON a.attrelid = to_regclass(t.name) "
+            "WHERE a.attname = 'event_id' AND NOT a.attisdropped",
+            (["zone_events", "attribute_events", "camera_events", "cam_events",
+              "schedule_alarm_events", "fov_events", "alarm_events", "system_events"],),
+        )
+        _align_event_id_sequence(db_controller, logger, event_tables=[row[0] for row in tables])
         if logger:
             try:
                 logger.info("DB startup migrations applied (idempotent)")

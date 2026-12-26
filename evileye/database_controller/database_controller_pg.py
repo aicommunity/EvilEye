@@ -9,6 +9,7 @@ from ..utils import utils
 from .database_controller_base import DatabaseControllerBase
 from psycopg2 import sql
 from psycopg2 import pool
+from psycopg2.pool import PoolError
 from psycopg2.extras import Json
 import copy
 from ..utils import threading_events
@@ -32,7 +33,12 @@ RETENTION_PREDICATES = {
 }
 
 
-# see https://ru.hexlet.io/blog/posts/python-postgresql
+def _new_connection_pool(*, idle_limit=4, **kwargs):
+    # psycopg2 eagerly opens minconn sessions at construction and subsequently
+    # uses minconn as the idle pool limit. Grow only when concurrent work arrives.
+    connections = pool.ThreadedConnectionPool(1, 10, **kwargs)
+    connections.minconn = idle_limit
+    return connections
 
 
 class DatabaseControllerPg(DatabaseControllerBase):
@@ -177,9 +183,8 @@ class DatabaseControllerPg(DatabaseControllerBase):
                 f"password={password_display}, platform={platform_info}"
             )
 
-            self.conn_pool = pool.ThreadedConnectionPool(
-                1,
-                10,
+            self.conn_pool = _new_connection_pool(
+                idle_limit=1 if self.journal_only else 4,
                 user=self.user_name,
                 password=self.password,
                 host=self.host_name,
@@ -248,14 +253,23 @@ class DatabaseControllerPg(DatabaseControllerBase):
             return
 
         try:
-            from .migrations import WRITE_RECEIPTS_DDL
+            from .migrations import RENAME_LEGACY_FOV, WRITE_RECEIPTS_DDL
 
             try:
                 self.query_checked(WRITE_RECEIPTS_DDL)
             except psycopg2.Error:
                 self.logger.warning("Cannot initialize PostgreSQL write receipts", exc_info=True)
-            for table_name in self.tables.keys():
-                self.create_table(table_name)
+            if "schedule_alarm_events" in self.tables and "fov_events" not in self.tables:
+                # Preserve the old data before creating a new empty target.
+                self.query_checked(RENAME_LEGACY_FOV)
+            present = self.query_checked(
+                "SELECT name FROM unnest(%s::text[]) AS names(name) "
+                "WHERE to_regclass(quote_ident(name)) IS NOT NULL", (list(self.tables),)
+            )
+            existing = {row[0] for row in present}
+            for table_name in self.tables:
+                if table_name not in existing:
+                    self.create_table(table_name)
 
             project_id = 0
             if not self._project_created:
@@ -312,6 +326,10 @@ class DatabaseControllerPg(DatabaseControllerBase):
         self._write_context.operation_id = operation_id
         try:
             return self.query_once(query_string, data)
+        except PoolError as exc:
+            # A busy pool is a transient failure. The worker retries with the
+            # same operation id and spools if no session becomes available.
+            raise psycopg2.OperationalError("PostgreSQL connection pool unavailable") from exc
         finally:
             self._write_context.operation_id = None
 
@@ -337,20 +355,26 @@ class DatabaseControllerPg(DatabaseControllerBase):
                                 len(batch), exc_info=True)
 
     @staticmethod
+    def _receipt_sql(cursor, command, values):
+        try:
+            cursor.execute(command, values)
+        except psycopg2.ProgrammingError as exc:
+            # The migration may be awaiting a DBA grant. Roll back the whole
+            # operation and keep it in the spool until permissions are fixed.
+            raise psycopg2.OperationalError("Write receipts unavailable") from exc
+
+    @staticmethod
     def _execute_checked(cursor, query_string, data, operation_id):
         if operation_id:
-            try:
-                cursor.execute(
-                    "INSERT INTO evileye_write_receipts(operation_id) VALUES (%s) "
-                    "ON CONFLICT DO NOTHING RETURNING operation_id", (operation_id,)
-                )
-            except psycopg2.ProgrammingError as exc:
-                # The receipt migration may be awaiting a DBA grant. Keep
-                # the operation in the spool without attempting an unsafe write.
-                raise psycopg2.OperationalError("Write receipts unavailable") from exc
+            DatabaseControllerPg._receipt_sql(
+                cursor, "INSERT INTO evileye_write_receipts(operation_id) VALUES (%s) "
+                "ON CONFLICT (operation_id) DO NOTHING RETURNING operation_id", (operation_id,)
+            )
             if cursor.fetchone() is None:
-                cursor.execute("SELECT result FROM evileye_write_receipts WHERE operation_id = %s",
-                               (operation_id,))
+                DatabaseControllerPg._receipt_sql(
+                    cursor, "SELECT result FROM evileye_write_receipts WHERE operation_id = %s",
+                    (operation_id,),
+                )
                 return cursor.fetchone()[0]
         cursor.execute(query_string, data)
         try:
@@ -360,8 +384,10 @@ class DatabaseControllerPg(DatabaseControllerBase):
         if operation_id and result is not None:
             # Objects and zones need RETURNING data even when COMMIT succeeded
             # but its response was lost before images could be saved.
-            cursor.execute("UPDATE evileye_write_receipts SET result = %s WHERE operation_id = %s",
-                           (Json(result), operation_id))
+            DatabaseControllerPg._receipt_sql(
+                cursor, "UPDATE evileye_write_receipts SET result = %s WHERE operation_id = %s",
+                (Json(result), operation_id),
+            )
         return result
 
     def query_once(self, query_string, data=None):
