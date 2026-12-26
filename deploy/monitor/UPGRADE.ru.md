@@ -2,7 +2,9 @@
 
 Часть [процедуры выпуска](../PRODUCTION.ru.md). Все блоки выполняет оператор в **одном Bash от user на .2** после согласования окна. Это отдельные этапы с проверкой результата. При ошибке остановиться. Не запускать документ целиком и не использовать `sudo`. До переключения сохранить копию обеих инструкций вне рабочей копии Git, чтобы они остались доступны после отката.
 
-База проверки — `develop` на `dbea4e70`, рабочий каталог `/home/user/EvilEyeDeploy`, editable-установка из `/home/user/EvilEye`. На этом узле API и обработчик живут в разных группах systemd. У API есть два процесса. У обработки три непрерывные записи и отдельный `evileye-run-poly-cameras-gst.scope`. В старой версии CLI `pipeline start --detach` может жить до выхода обработчика, на момент проверки его держал `evileye-recovery-launch-20261226.service`.
+База проверки — `develop` на `dbea4e70`, рабочий каталог `/home/user/EvilEyeDeploy`, editable-установка из `/home/user/EvilEye`. Исходное состояние для этой процедуры — два процесса API в `evileye.service` и обработчик с тремя непрерывными записями в отдельном `evileye-run-poly-cameras-gst.scope`. В старой версии CLI `pipeline start --detach` может жить до выхода обработчика, на момент проверки его держал `evileye-recovery-launch-20261226.service`. Команды выполняет пользователь ОС `user`. Параметр `--user` у `systemctl` и `systemd-run` выбирает его менеджер служб. Имя пользователя в этот параметр не передают.
+
+**Штатный запуск службы может запустить камеры.** В `dbea4e70` и `6414ad9` параметр `server --config` включает автозапуск. Для существующего файла `server.py` передаёт содержимое в `mgr.create`, который заново записывает JSON с другим форматированием. Затем `mgr.start` может создать `process.py` внутри `evileye.service`. Если обнаружена такая группа, прервите процедуру до отдельной проверки владельца и плана остановки. Не останавливайте всю службу вместе с открытыми MP4 и не добавляйте второй обработчик. При обновлении и откате ниже API запускается однократно без `--config`. Обычные последующие старты сохраняют автозапуск.
 
 **Возможен пропуск записи.** На старой версии после SIGTERM оставались нечитаемые незавершённые MP4. Остановка ниже привязана к общей ротации трёх потоков. Даже тогда конец новых файлов и интервал до возобновления записи могут быть потеряны. Если пропуск недопустим, отложить работы до организации резервной записи. На время окна исключить параллельный запуск, действия операторов в API, изменение конфигурации, плановый перезапуск и перезагрузку хоста. Не выполнять установщики службы или таймеров, `prod up/down`, `watchdog-check`, `one_time_disk_cleanup.sh`. Установщик сразу активирует таймеры, а проверка watchdog может перезапустить обработку.
 
@@ -23,6 +25,10 @@ EE_FILE=$EE_SITE/configs/$EE_CFG
 EE_BIN=/home/user/.local/bin/evileye
 EE_BAK=$STAGE/svc
 EE_USER=$HOME/.config/systemd/user
+EE_RUNTIME=/run/user/$(id -u)
+EE_DROP_DIR=$EE_RUNTIME/systemd/user/evileye.service.d
+EE_DROP=$EE_DROP_DIR/90-evileye-upgrade.conf
+EE_API_CMD="$EE_BIN server --host 0.0.0.0 --port 8181 --no-reload"
 EE_SCOPE=evileye-run-poly-cameras-gst.scope
 EE_TIMERS=(evileye-{watchdog,event-health,morning-report}.timer)
 EE_JOBS=(evileye-{watchdog,event-health,morning-report}.service)
@@ -32,6 +38,30 @@ EE_SCRIPTS=(common.sh health_check.sh event_health.sh restart_evileye.sh
             morning_report.sh start_evileye_gui.sh)
 export DEPLOY_DIR=$EE_SITE MONITOR_DIR=$EE_MON CONFIG_NAME=$EE_CFG EVILEYE_SITE_DIR=$EE_SITE
 ee_ctl() { systemctl --user "$@"; }
+ee_prop() {
+    local value
+    value=$(ee_ctl show evileye.service -p "$1" --value) || return 1
+    [[ $value == "$2" ]]
+}
+ee_original_api() {
+    local unit=$EE_USER/evileye.service
+    [[ $(id -un) == user && ${XDG_RUNTIME_DIR:-} == "$EE_RUNTIME" ]]
+    [[ $(stat -c '%U:%a' "$EE_RUNTIME") == user:700 ]]
+    [[ $(realpath -m "$EE_DROP_DIR") == "$EE_DROP_DIR" && ! -e $EE_DROP_DIR && ! -L $EE_DROP_DIR ]]
+    [[ -f $unit && ! -L $unit && $(stat -c '%U:%h' "$unit") == user:1 ]]
+    ee_prop FragmentPath "$unit"
+    ee_prop DropInPaths ''
+    ee_prop NeedDaemonReload no
+    ee_prop Type simple
+    ee_prop WorkingDirectory "$EE_SITE"
+    ee_prop ExecStartPre ''
+    ee_prop ExecStartPost ''
+    ee_prop Restart on-failure
+    ee_prop KillMode control-group
+    [[ $(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$unit") == 1 ]]
+    grep -Fxq -e "ExecStart=$EE_API_CMD --config configs/$EE_CFG" \
+              -e "ExecStart=$EE_API_CMD --config $EE_FILE" "$unit"
+}
 ee_guard() { (cd "$EE_SITE" && /usr/bin/python3 -m evileye.deploy_monitor.linux_watchdog "$@"); }
 ee_api() {
     curl -fsS --noproxy '*' --max-time 4 --retry 15 --retry-delay 2 --retry-connrefused \
@@ -87,7 +117,7 @@ ee_port_free() {
 [[ $(stat -c '%U:%a' "$STAGE") == user:700 && ! -L $STAGE ]]
 [[ $(stat -c '%U:%G:%a:%h' "$EE_FILE") == user:user:600:1 && ! -L $EE_FILE ]]
 [[ $(command -v evileye) == "$EE_BIN" && -x $EE_BIN ]]
-command -v ffmpeg ffprobe
+command -v ffmpeg ffprobe systemd-run
 mountpoint -q /media/user/Data8
 df -h /media/user/Data8 /dev/shm "$EE_SITE" "$STAGE"
 df -i /media/user/Data8 /dev/shm "$EE_SITE"
@@ -109,7 +139,7 @@ for u in "${EE_JOBS[@]}"; do
         grep -Fq "$v" "$EE_USER/$u"
     done
 done
-grep -Fxq "ExecStart=$EE_BIN server --host 0.0.0.0 --port 8181 --no-reload --config configs/$EE_CFG" "$EE_USER/evileye.service"
+ee_original_api
 grep -Fxq "ExecStart=$EE_MON/scripts/health_check.sh" "$EE_USER/evileye-watchdog.service"
 grep -Fxq "ExecStart=/bin/bash $EE_MON/scripts/event_health.sh" "$EE_USER/evileye-event-health.service"
 grep -Fxq "ExecStart=$EE_MON/scripts/morning_report.sh" "$EE_USER/evileye-morning-report.service"
@@ -145,7 +175,7 @@ HASH
 
 ~~~bash
 (set -C; cat >"$EE_BAK/owner.py" <<'PY'
-import os, signal, subprocess, sys, time
+import os, psutil, signal, subprocess, sys, time
 from pathlib import Path
 
 site = Path("/home/user/EvilEyeDeploy")
@@ -168,18 +198,23 @@ def args(p):
     require(p.stat().st_uid == os.getuid() and (p / "cwd").resolve() == site, "foreign owner or cwd")
     return (p / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
 
-def check_api():
-    roles = []
+def check_api(standalone=False):
+    main = subprocess.check_output(["systemctl", "--user", "show", "evileye.service",
+                                    "-p", "MainPID", "--value"], text=True).strip()
+    common = ["--host", "0.0.0.0", "--port", "8181"]
+    cli = ["/home/user/.local/bin/evileye", "server", *common, "--no-reload"]
+    server = [str(repo / "server.py"), *common, "--log-level", "info", "--no-reload"]
+    tails = [[]]
+    if not standalone:
+        tails.extend([["--config", "configs/" + cfg.name], ["--config", str(cfg)]])
+    members = {}
     for p in group("evileye.service"):
-        a = args(p)
-        require("--config" in a and (site / a[a.index("--config")+1]).resolve() == cfg, "API config")
-        if a[1:3] == ["/home/user/.local/bin/evileye", "server"]:
-            roles.append("cli")
-        elif a[1] == str(repo / "server.py"):
-            roles.append("api")
-        else:
-            raise SystemExit("extra process in API unit")
-    require(sorted(roles) == ["api", "cli"], "API group changed")
+        members[p.name] = args(p)[1:]
+    require(len(members) == 2 and main in members, "unexpected API group, check autorun")
+    child = next(pid for pid in members if pid != main)
+    require(psutil.Process(int(child)).ppid() == int(main), "unexpected server parent")
+    require(any(members[main] == cli + t and members[child] == server + t for t in tails),
+            "unexpected API argv or config")
 
 def pipeline():
     expected = [str(repo / "process.py"), "--config", str(cfg), "--no-gui", "--no-autoclose"]
@@ -216,13 +251,20 @@ def verify_closed(path):
     print(path, float(duration), "s, decoded", flush=True)
 
 action = sys.argv[1]
-if action == "api":
-    check_api()
+if action in {"api", "api-only"}:
+    check_api(standalone=action == "api-only")
     sys.exit(0)
-require(action in {"inspect", "rotate-stop", "verify", "heartbeat"}, "unsupported action")
+require(action in {"inspect", "rotate-stop", "verify", "heartbeat", "diagnostics"}, "unsupported action")
 p = pipeline()
 fd = os.pidfd_open(int(p.name))
 require(pipeline() == p, "PID changed")
+if action == "diagnostics":
+    check_api(standalone=True)
+    env = (p / "environ").read_bytes().split(b"\0")
+    require(b"EVILEYE_PERF_DIAG=1" in env and b"EVILEYE_PERF_DIAG_EVERY=25" in env,
+            "missing pipeline diagnostics")
+    print("diagnostics enabled for PID", p.name)
+    sys.exit(0)
 old = opened(p)
 require(len(old) == 3, "expected three open MP4")
 print("PID", p.name, *old.values(), sep="\n", flush=True)
@@ -269,6 +311,7 @@ require(pipeline() == p and opened(p) == new, "pipeline or files changed")
 print("three new segments growing", flush=True)
 if action == "rotate-stop":
     require(time.monotonic() - first < 45, "rotation too spread out")
+    check_api()
     signal.pidfd_send_signal(fd, signal.SIGTERM)
     print("SIGTERM sent only to", p.name)
 PY
@@ -289,7 +332,7 @@ ee_owner inspect
 ee_owner rotate-stop
 ~~~
 
-Дождаться исчезновения scope и старого CLI. При наличии постороннего scope, остатков дочерних процессов, нештатного завершения либо изменения состава группы API не продолжать. Не применять `pkill`, `killall` или остановку всех scope. Если старый launcher остался в состоянии `failed`, проверить его `MainPID`, `ControlGroup` и `Result` и выяснить причину, прежде чем сбрасывать состояние именно этого юнита.
+Дождаться исчезновения scope и старого CLI. Не ждать завершения по одному лишь `kill -0` или наличию PID в `/proc`. Процесс в состоянии `Z` уже завершился и может оставаться там до обработки статуса родителем. При наличии постороннего scope, живых дочерних процессов, нештатного завершения либо изменения состава группы API не продолжать. Не применять `pkill`, `killall` или остановку всех scope. Если старый launcher остался в состоянии `failed`, проверить его `MainPID`, `ControlGroup` и `Result` и выяснить причину, прежде чем сбрасывать состояние именно этого юнита.
 
 ~~~bash
 for i in {1..120}; do if ee_free; then break; fi; sleep 1; done
@@ -359,32 +402,101 @@ PY
     [[ $(stat -c '%U:%G:%a' "$EE_FILE") == user:user:600 ]]
     ee_check_code
 }
+~~~
+
+### Однократный запуск API без камер
+
+Для этого узла подходит исходный пользовательский юнит с `Restart=on-failure`, без других drop-in и с проверенной строкой `ExecStart`. Временный файл в `$XDG_RUNTIME_DIR/systemd/user` сбрасывает эту строку и задаёт команду без `--config`. На время загрузки API он запрещает автоматический рестарт. После ответа API обработчик `EXIT` удаляет только файл этого окна и перечитывает юниты без перезапуска службы. Сверяем `InvocationID`, реальные аргументы обоих процессов и неизменность JSON. Содержимое постоянного юнита и параметры следующего запуска остаются прежними.
+
+~~~bash
+ee_override_text() {
+    local stage
+    stage=$(stat -c '%d:%i' "$EE_BAK") || return 1
+    printf '%s\n' "# EvilEye upgrade $stage" '[Service]' 'ExecStart=' "ExecStart=$EE_API_CMD" 'Restart=no'
+}
+ee_restore_api() {
+    [[ $(id -un) == user && ${XDG_RUNTIME_DIR:-} == "$EE_RUNTIME" ]] || return 1
+    [[ $(realpath -e "$EE_DROP_DIR") == "$EE_DROP_DIR" && $(stat -c '%U:%a' "$EE_DROP_DIR") == user:700 ]] || return 1
+    [[ -f $EE_DROP && ! -L $EE_DROP && $(stat -c '%U:%a:%h' "$EE_DROP") == user:600:1 ]] || return 1
+    cmp -s -- "$EE_DROP" <(ee_override_text) || return 1
+    rm -- "$EE_DROP" || return 1
+    rmdir -- "$EE_DROP_DIR" || return 1
+    ee_ctl daemon-reload
+}
+ee_api_only() {
+    local mode=$1 id
+    id=$(cat "$EE_BAK/api.$mode.id")
+    [[ $id =~ ^[[:xdigit:]]{32}$ ]]
+    ee_original_api
+    cmp "$EE_BAK/units/evileye.service" "$EE_USER/evileye.service"
+    ee_api
+    ee_owner api-only
+    ee_prop ActiveState active
+    ee_prop InvocationID "$id"
+    cmp "$STAGE/config.$mode.json" "$EE_FILE"
+}
 ee_start_api() {
+    local mode=$1 id loaded
+    [[ $mode == preview || $mode == rollback ]]
     ee_quiet
     ee_free
     ee_port_free
     mountpoint -q /media/user/Data8
     [[ -w /media/user/Data8/EvilEyeData ]]
-    ee_ctl start evileye.service
-    ee_api
-    ee_ctl is-active evileye.service
-    ee_owner api
+    ee_original_api
+    ee_prop ActiveState inactive
+    cmp "$EE_BAK/units/evileye.service" "$EE_USER/evileye.service"
+    cmp "$STAGE/config.$mode.json" "$EE_FILE"
+    [[ ! -e $EE_BAK/api.$mode.id && ! -L $EE_BAK/api.$mode.id ]]
+    (
+        set -euo pipefail
+        umask 077
+        mkdir -p -- "$EE_RUNTIME/systemd/user"
+        mkdir -m 700 -- "$EE_DROP_DIR"
+        trap 'ee_restore_api || { echo "Check runtime drop-in and daemon-reload" >&2; exit 1; }' EXIT
+        trap 'exit 130' HUP INT TERM
+        (set -C; ee_override_text >"$EE_DROP")
+        ee_ctl daemon-reload
+        ee_prop DropInPaths "$EE_DROP"
+        ee_prop Restart no
+        loaded=$(ee_ctl show evileye.service -p ExecStart --value)
+        [[ $loaded == *"argv[]=$EE_API_CMD ;"* && $loaded != *--config* ]]
+        ee_prop ActiveState inactive
+        ee_free
+        ee_ctl start evileye.service
+        ee_api
+        ee_owner api-only
+        ee_free
+        id=$(ee_ctl show evileye.service -p InvocationID --value)
+        [[ $id =~ ^[[:xdigit:]]{32}$ ]]
+        (set -C; printf '%s\n' "$id" >"$EE_BAK/api.$mode.id")
+    )
+    ee_api_only "$mode"
+    ee_free
     (cd "$EE_SITE" && /usr/bin/python3 -B -c \
       'from evileye.stack_control import should_use_managed_launch; import sys; sys.exit(not should_use_managed_launch())')
 }
 ~~~
 
-После подтверждения целевой ревизии запустить **только** блок предварительного просмотра. Ответ `/ready` подтверждает доступность API по loopback. Его недостаточно для приёмки обработки. `preflight` проверяет тома, резерв SHM и блокировку ручной остановки. При отказе разобраться с причиной, не сбрасывать блокировки вручную.
+Выполняйте функции как отдельные команды при `set -e`, вне условий, цепочек `&&`, `||` и конвейеров. Если сессия оборвалась, проверьте `ee_ctl show evileye.service -p ActiveState -p MainPID -p InvocationID -p DropInPaths` и наличие `$EE_DROP`. Восстановите переменные и функции из той же копии инструкции. Для оставшегося файла этого окна выполните `ee_restore_api`. Если файл уже убран, а перечитывание прервалось, выполните `ee_ctl daemon-reload`. Сверьте `ee_original_api` и состав группы. При постороннем файле, изменении владельца или отказе проверки остановитесь для разбора. Не применяйте `systemctl revert`, удаление каталога с содержимым или повторный старт.
+
+### Проверка preview
+
+После подтверждения целевой ревизии запустить **только** блок предварительного просмотра. Ответ `/ready` подтверждает доступность API по loopback. Его недостаточно для приёмки обработки. `preflight` проверяет тома, резерв SHM и блокировку ручной остановки. После восстановления юнита любой рестарт API снова может запустить камеры. Непосредственно перед единственным запуском обработчика повторно проверяются экземпляр API и отсутствие обработчика. Диагностика передаётся через окружение этого CLI в отдельный scope. Команда `diagnostics` проверяет две переменные у `process.py` без печати окружения. При отказе разобраться с причиной, не сбрасывать блокировки вручную.
 
 ~~~bash
 ee_install preview
 ee_guard preflight
-ee_start_api
+ee_start_api preview
 ee_guard preflight
+ee_api_only preview
 ee_free
 EE_SINCE=$(date +%s)
-(cd "$EE_SITE" && "$EE_BIN" pipeline start "$EE_CFG" --detach --no-gui)
+(cd "$EE_SITE" && EVILEYE_PERF_DIAG=1 EVILEYE_PERF_DIAG_EVERY=25 \
+    "$EE_BIN" pipeline start "$EE_CFG" --detach --no-gui)
 ee_guard ready "$EE_SINCE"
+ee_api_only preview
+ee_owner diagnostics
 ee_owner inspect
 ee_owner verify
 ~~~
@@ -422,7 +534,8 @@ PY
 
 ~~~bash
 ee_quiet
-ee_api
+ee_api_only preview
+ee_owner diagnostics
 ee_owner inspect
 EE_PID=$(ee_guard child)
 [[ $EE_PID =~ ^[0-9]+$ ]]
@@ -436,7 +549,8 @@ for u in "${EE_JOBS[@]}"; do
     ee_ctl show "$u" -p Result -p ExecMainStatus -p ExecMainExitTimestamp
 done
 [[ $(ee_guard child) == "$EE_PID" ]]
-ee_api
+ee_api_only preview
+ee_owner diagnostics
 ee_owner inspect
 ee_owner verify
 /usr/bin/python3 -B - "$EE_MON/state.json" "$EE_PID" <<'PY'
@@ -452,12 +566,14 @@ PY
 ## 6. Откат
 
 1. Выполнить `ee_pause`. Если конвейер работает, повторить `ee_owner inspect` и `ee_owner rotate-stop` из раздела 3, дождаться `ee_free`. Если запуск уже завершился аварийно, проверить отсутствие процесса, осиротевших работников и scope, пропустить отправку сигнала. Если конвейер жив, но не пишет, ротация не подтверждается. В таком случае необходима отдельная оценка риска незавершённых файлов, не применять принудительное завершение автоматически.
-2. Если API активен, выполнить `ee_owner api` и `ee_ctl stop evileye.service`. Если служба уже остановлена, проверить `ActiveState=inactive` и пустую группу. При расхождениях остановить процедуру.
+2. Убедиться, что временный drop-in убран по разделу 4. Выполнить `ee_original_api` и `ee_free`. Если API активен, выполнить `ee_owner api` и `ee_ctl stop evileye.service`. Если служба уже остановлена, проверить `ActiveState=inactive` и пустую группу. Отдельно проверить освобождение порта. При запуске камер внутри API или ином расхождении остановить процедуру.
 3. Сохранить установленные файлы перед обратной заменой, включая возможные изменения операторов.
 
 ~~~bash
 ee_quiet
 ee_free
+ee_prop ActiveState inactive
+ee_port_free
 EE_FAILED=$(mktemp -d "$EE_BAK/failed.XXXXXXXX")
 cp -a -- "$EE_FILE" "$EE_MON/scripts" "$EE_FAILED/"
 df -h /media/user/Data8 /dev/shm
@@ -468,17 +584,20 @@ df -i /media/user/Data8 /dev/shm
 
 ~~~bash
 ee_install rollback
-ee_start_api
-ee_free
+ee_start_api rollback
 EE_LAUNCH=evileye-upgrade-launch-$(date +%Y%m%d%H%M%S)
+ee_api_only rollback
+ee_free
 systemd-run --user --collect --unit="$EE_LAUNCH" --working-directory="$EE_SITE" \
+    --setenv=EVILEYE_PERF_DIAG=1 --setenv=EVILEYE_PERF_DIAG_EVERY=25 \
     "$EE_BIN" pipeline start "$EE_CFG" --detach --no-gui
 ~~~
 
-5. Дождаться запуска обработчика. В `dbea4e70` временный CLI может оставаться активным до завершения обработки. Проверить API, возраст и смену heartbeat, все три закрытые записи и рост новых файлов, авторизованное воспроизведение. Ниже проверка чтения, повторная команда запуска не нужна.
+5. Дождаться запуска обработчика. В `dbea4e70` временный CLI может оставаться активным до завершения обработки. Для его временной службы обе переменные заданы через `systemd-run --user --setenv`. Не выводить аргументы процессов старой версии и полное окружение, они могут содержать токены. Проверить API, возраст и смену heartbeat, все три закрытые записи и рост новых файлов, авторизованное воспроизведение. Ниже проверка чтения, повторная команда запуска не нужна.
 
 ~~~bash
-ee_api
+ee_api_only rollback
+ee_owner diagnostics
 ee_owner inspect
 ee_owner heartbeat
 ee_owner verify

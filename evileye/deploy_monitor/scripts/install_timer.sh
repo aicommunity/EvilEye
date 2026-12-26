@@ -123,7 +123,7 @@ Environment=DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}"
 cat >"$SYSTEMD_USER_DIR/evileye-watchdog.service" <<EOF
 [Unit]
 Description=EvilEye health watchdog
-After=network.target
+After=network.target evileye-event-health.service
 
 [Service]
 Type=oneshot
@@ -177,7 +177,7 @@ EOF
 cat >"$MONITOR_DIR/systemd/evileye-watchdog.service" <<EOF
 [Unit]
 Description=EvilEye health watchdog
-After=network.target
+After=network.target evileye-event-health.service
 
 [Service]
 Type=oneshot

@@ -303,3 +303,11 @@ bash "$1"
     assert "stale" not in (site / "monitor/scripts/health_check.sh").read_text()
     assert "EVILEYE_WATCHDOG_SHM_MIN_MIB=192" in (
         site / ".config/systemd/user/evileye-watchdog.service").read_text()
+    # When both timers fire together, poll must release the shared health lock
+    # before the full check starts. A full check alone must not trigger a poll.
+    for folder in (site / ".config/systemd/user", site / "monitor/systemd",
+                   root / "evileye/deploy_monitor/systemd"):
+        unit = (folder / "evileye-watchdog.service").read_text().split("[Service]", 1)[0]
+        assert "After=network.target evileye-event-health.service" in unit.splitlines()
+        assert not any("evileye-event-health.service" in line for line in unit.splitlines()
+                       if line.startswith(("Requires=", "Wants=")))
