@@ -32,6 +32,11 @@ def candidates(data: bytes, digest: str, mount: Path) -> dict[str, bytes]:
             "Review obsolete storage aliases")
     sources = config["pipeline"]["sources"]
     require([s["source_ids"] for s in sources] == [[0], [1, 2], [3, 4]], "Unexpected camera layout")
+    # Keep one pair of split frames together. A long adapter queue can take
+    # seconds to drain when all five detectors start simultaneously.
+    for source in sources:
+        require("queue_size" not in source, "Review existing input queue limit")
+        source["queue_size"] = 2
     for section in [config, *sources]:
         record = section["record"]
         require(record["enabled"] is True and record["continuous_recording_enabled"] is True

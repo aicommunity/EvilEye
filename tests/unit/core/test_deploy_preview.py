@@ -32,6 +32,7 @@ def test_preview_preserves_events_and_disables_old_cleanup_for_rollback(tmp_path
     assert storage["required_mount"] == str(tmp_path)
     assert storage["retention_days"] == {"streaming_video": 30, "event_videos": 3, "event_images": 180}
     assert "max_dir_size_gb" not in storage
+    assert [s["queue_size"] for s in preview["pipeline"]["sources"]] == [2, 2, 2]
     for target in [preview, *preview["pipeline"]["sources"]]:
         assert target["record"]["retention_days"] == 30
         assert target["record"]["min_free_space_pct"] == 10
@@ -49,6 +50,11 @@ def test_preview_rejects_drift_and_wrong_archive(tmp_path):
         candidates(data, digest, tmp_path / "different")
     modified = data.replace(b"200", b"500")
     with pytest.raises(ValueError, match="legacy policy"):
+        candidates(modified, hashlib.sha256(modified).hexdigest(), tmp_path)
+    edited = json.loads(data)
+    edited["pipeline"]["sources"][1]["queue_size"] = 8
+    modified = json.dumps(edited).encode()
+    with pytest.raises(ValueError, match="queue limit"):
         candidates(modified, hashlib.sha256(modified).hexdigest(), tmp_path)
 
 
