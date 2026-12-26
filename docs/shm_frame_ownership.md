@@ -1,6 +1,21 @@
 # Shared-memory frame ownership (TD-PS-D2)
 
-Status: design only. Runtime behaviour does not change with this note. The segment pool in `SharedFrameTransport` is already in place. What remains is skipping a second pixel copy when several process stages receive the same unchanged frame. That skip is not safe until a segment has a reference count.
+The transport and admission limits below are implemented. Sharing an unchanged frame between process stages remains a design proposal. That optimization needs a reference count.
+
+## Allocation and recovery
+
+Each allocating process shares a byte budget across its transports. Set these variables before starting the process. The defaults are conservative starting points and should be measured with the deployed resolutions and queue depths.
+
+| Variable | Default | Scope |
+|---|---|---|
+| `EVILEYE_SHM_MAX_BYTES` | 2 GiB | Active and idle frame payloads combined per process |
+| `EVILEYE_SHM_POOL_MAX_BYTES` | Smaller of 256 MiB and 25% of the limit | Idle payloads combined per process |
+| `EVILEYE_SHM_MIN_FREE_BYTES` | Smaller of 64 MiB and 5% of tmpfs | Advisory headroom before reserving a new Linux segment |
+| `EVILEYE_SHM_POOL_MAX_FREE` | 16 | Idle segments per shape and dtype within one transport |
+
+Linux checks available space and calls `posix_fallocate` on the new POSIX SHM descriptor before copying pixels. Failure, including unsupported reservation, drops the input and pauses new allocations on that transport for 250 ms. Existing consumers can finish. Byte budget exhaustion rejects input until capacity becomes available. The process plugin and capture worker rate-limit warnings. Inspect `get_runtime_stats()["frame_transport"]` for current active and idle payloads, pressure drops, reuse and process totals. Payload counts exclude page rounding and unrelated processes. Linux admission still applies when multiple processes share tmpfs. Windows continues to use native named mappings.
+
+Each Linux producer holds an exclusive lock on a private `.evileye_frame_v1_<pid>_<nonce>.owner` file in `/dev/shm`. Segment names contain the same random session prefix. Startup of an allocating process and subsequent pressure checks (at most once per 30 s per process) collect private regular files only for dead PIDs with an unlocked matching lease and the current UID. Unknown, reused or inaccessible live PIDs, legacy `psm_*`, symlinks, names without a lease and other users' files are skipped. A process crash can therefore leave a session until the next sweep. Do not blanket-delete shared memory. Normal shutdown releases active and pooled segments, including requests awaiting an ACK. A late ACK cannot release a newly reused generation.
 
 ## What happens today
 

@@ -86,3 +86,37 @@ def test_process_runtime_transports_frame_handle_and_restores_parent_frame(monke
     finally:
         adapter.stop()
         adapter.release()
+
+
+def test_process_runtime_drops_partial_batch_under_shm_pressure(monkeypatch):
+    from evileye.core.frame_memory import FrameMemoryBudget
+
+    monkeypatch.setenv("EVILEYE_SHM_MAX_BYTES", "64")
+    monkeypatch.setenv("EVILEYE_SHM_POOL_MAX_BYTES", "64")
+    adapter = EvilEyeBase.create_instance(_register_descriptor_echo())
+    adapter.set_params(module_id="test_frame_handle_runtime/echo", execution_mode="process")
+    adapter._frame_transport = SharedFrameTransport(pool_segments=True, budget=FrameMemoryBudget())
+    assert adapter.init()
+    frame = Frame()
+    frame.image = np.ones((8, 8), dtype=np.uint8)
+    adapter.start()
+    try:
+        adapter.put((frame, frame))
+        stats = adapter.get_runtime_stats()
+        assert stats["in_flight"] == 0
+        assert stats["input_queue_dropped"] == 1
+        assert stats["frame_transport"]["capacity_drops"] == 1
+        assert stats["frame_transport"]["active_bytes"] == 0
+        assert not adapter._process_pending
+        adapter.put(({"job": "single"}, frame))
+        deadline = time.monotonic() + 10
+        output = None
+        while output is None and time.monotonic() < deadline:
+            output = adapter.get()
+            time.sleep(0.01)
+        assert output is not None and output[0]["sum"] == 64
+        assert adapter.get_runtime_stats()["worker_restarts"] == 0
+    finally:
+        adapter.stop()
+        assert adapter._frame_transport.stats()["process_bytes"] == 0
+        adapter.release()

@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from ..base_class import EvilEyeBase
+from ..frame_memory import FrameCapacityError
 from ..mp_worker import MpWorker
 from ..plugins import ModuleRuntimeContext, PluginError, plugin_registry
 from .policy import (
@@ -244,6 +245,7 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
                 _os.getenv("EVILEYE_SHM_POOL", "1")
             ).strip().lower() not in {"0", "false", "no", "off"}
         )
+        self._next_shm_warning = 0.0
         self._process_pending: dict[int, dict[str, Any]] = {}
         self._process_pending_lock = threading.Lock()
         self._process_sequence = 0
@@ -743,6 +745,20 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
                 return
             self._release_process_payload(dropped_payload)
             self._track_submitted_item(dropped_payload)
+        except FrameCapacityError as exc:
+            # Nothing was submitted. Do not count this as an outstanding
+            # request or restart a healthy worker on tmpfs pressure.
+            self._release_process_request(request_id)
+            self.input_queue_dropped += 1
+            self._transient_problems.record()
+            now = time.monotonic()
+            if now >= self._next_shm_warning:
+                self._next_shm_warning = now + 30.0
+                self.logger.warning(
+                    "Plugin module %s dropped frame under SHM pressure: %s (%s)",
+                    self.module_id, exc, self._frame_transport.stats(),
+                )
+            return
         except queue.Full as exc:
             self._release_process_request(request_id)
             self.input_queue_rejected += 1
@@ -1029,6 +1045,7 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
             "output_queue_size": output_queue_size,
             "input_queue_dropped": self.input_queue_dropped,
             "input_queue_rejected": self.input_queue_rejected,
+            "frame_transport": self._frame_transport.stats(),
             "in_flight": self.pending_work_count(),
             "degraded": self.degraded,
             "error_policy": self._error_policy.policy,
@@ -1063,10 +1080,14 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
         if self._output_drainer is not None and self._output_drainer.is_alive():
             self._output_drainer.join(timeout=2.0)
         self._output_drainer = None
-        if self._mp_control is not None:
-            self._mp_control.stop()
-            self._mp_control = None
-        self._release_all_process_requests()
+        try:
+            if self._mp_control is not None:
+                self._mp_control.stop()
+                self._mp_control = None
+        finally:
+            self._release_all_process_requests()
+            self._clear_pending_items()
+            self._frame_transport.release_all_owned()
         try:
             self._input_queue.put_nowait(None)
         except queue.Full:
@@ -1077,15 +1098,6 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
 
     def release_impl(self):
         self.stop()
-        # Unmap/unlink pooled SHM segments as well (stop() only returns active
-        # handles to the pool).
-        try:
-            self._frame_transport.release_all_owned()
-        except Exception:
-            self.logger.exception(
-                "Plugin module %s failed to release frame transport segments",
-                self.module_id,
-            )
 
     def reset_impl(self):
         self.stop()
