@@ -31,6 +31,35 @@ def test_today_rebuild_sec_is_five_minutes():
     assert idx.TODAY_REBUILD_SEC == 300.0
 
 
+def test_scheduled_warm_detects_rotation_just_before_today_cache_expires(tmp_path, monkeypatch):
+    from evileye.api.core import playback_index_warmer as warmer
+    from evileye.api.core import playback_service as svc
+
+    day = "2026-12-27"
+    camera_dir = tmp_path / "Streams" / day / "Cam1"
+    camera_dir.mkdir(parents=True)
+    monkeypatch.setattr(svc, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(idx, "_is_today", lambda date: date == day)
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(idx.time, "time", lambda: now[0])
+
+    first = camera_dir / "first.mp4"
+    first.touch()
+    rows = [{"path": str(first), "playable": False}]
+    idx.upsert_segment_index_camera(day, "Cam1", rows)
+    assert not warmer._needs_segment_rebuild(day)
+    second = camera_dir / "second.mp4"
+    second.touch()
+    now[0] += idx.TODAY_REBUILD_SEC - 0.2
+    # Foreground reads keep the soft TTL while the scheduled pass catches up.
+    assert idx.read_segment_index_if_fresh(day) == {"Cam1": rows}
+    updated = [{"path": str(first), "playable": True}, {"path": str(second), "playable": False}]
+    monkeypatch.setattr(svc, "load_segments_uncached", lambda camera, *, date: updated)
+    assert warmer.warm_segment_index_for_date(day, cameras=["Cam1"]) == "built"
+    assert idx.read_segment_index_if_fresh(day) == {"Cam1": updated}
+    assert warmer.warm_segment_index_for_date(day, cameras=["Cam1"]) == "skip"
+
+
 def test_filter_segments_window():
     rows = [
         {"path": "a", "start_ts": 10.0, "end_ts": 20.0},

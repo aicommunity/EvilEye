@@ -160,16 +160,17 @@ def event_intervals_path(events_meta_dir: Path) -> Path:
     return events_meta_dir / "event_intervals.json"
 
 
-def _index_fresh(path: Path, source_mtime: float, date_folder: str) -> dict[str, Any] | None:
+def _index_fresh(
+    path: Path, source_mtime: float, date_folder: str, *, allow_today_grace: bool = True
+) -> dict[str, Any] | None:
     data = _read_json(path)
     if not data or int(data.get("version") or 0) != INDEX_VERSION:
         return None
     stored = float(data.get("source_mtime") or 0.0)
     if abs(stored - source_mtime) > 1e-3:
-        if not (_is_today(date_folder) and (time.time() - float(data.get("built_at") or 0.0)) < TODAY_REBUILD_SEC):
+        if not allow_today_grace or not _is_today(date_folder):
             return None
-        # Today soft TTL: still accept briefly even if mtime drifted.
-        if not _is_today(date_folder):
+        if time.time() - float(data.get("built_at") or 0.0) >= TODAY_REBUILD_SEC:
             return None
     return data
 
@@ -198,13 +199,15 @@ def _present_segments(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]
     return [row for row in rows or [] if not row.get("path") or os.path.isfile(row["path"])]
 
 
-def read_segment_index_if_fresh(date_folder: str) -> dict[str, list[dict[str, Any]]] | None:
+def read_segment_index_if_fresh(
+    date_folder: str, *, allow_today_grace: bool = True
+) -> dict[str, list[dict[str, Any]]] | None:
     from evileye.api.core import playback_service as svc
 
     streams_dir = svc.data_dir() / "Streams" / date_folder
     index_path = segment_index_path(streams_dir)
     source_mtime = _dir_mtime_sig(streams_dir, ("**/*.mp4", "**/*.session.json"))
-    cached = _index_fresh(index_path, source_mtime, date_folder)
+    cached = _index_fresh(index_path, source_mtime, date_folder, allow_today_grace=allow_today_grace)
     if cached is None:
         return None
     by_camera = cached.get("by_camera") or {}
