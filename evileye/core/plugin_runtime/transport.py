@@ -56,7 +56,7 @@ _FRAME_METADATA_FIELDS = (
 )
 
 
-def _prepare_item_for_process(item: Any, transport, request_id: int):
+def _prepare_item_for_process(item: Any, transport, request_id: int, *, metadata_only=False):
     from ..frame import Frame
 
     frames: dict[int, Frame] = {}
@@ -70,7 +70,14 @@ def _prepare_item_for_process(item: Any, transport, request_id: int):
             if handle is None:
                 handle = getattr(value, "frame_ref", None)
             image = getattr(value, "image", None)
-            if image is not None:
+            descriptor = Frame()
+            if (
+                metadata_only and getattr(image, "ndim", 0) >= 2
+                and image.size and not image.dtype.hasobject
+            ):
+                descriptor._process_image_shape = tuple(image.shape[:2])
+                handle = None
+            elif image is not None:
                 handle = transport.alloc_frame(
                     image=image,
                     frame_id=int(getattr(value, "frame_id", 0) or 0),
@@ -78,7 +85,6 @@ def _prepare_item_for_process(item: Any, transport, request_id: int):
                 )
                 handles.append(handle)
 
-            descriptor = Frame()
             for field in _FRAME_METADATA_FIELDS:
                 setattr(descriptor, field, getattr(value, field, None))
             descriptor.image = None

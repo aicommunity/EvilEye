@@ -48,7 +48,7 @@ def test_botsort_plugin_keeps_tracker_state_per_source(monkeypatch):
         def reset(self):
             self.reset_count += 1
 
-    def fake_update(tracker, _detections, _image, time_stamp=None):
+    def fake_update(tracker, _detections, _image, time_stamp=None, *, image_shape=None):
         updated_trackers.append(tracker)
         result = TrackingResultList()
         result.time_stamp = time_stamp
@@ -198,18 +198,25 @@ def test_surveillance_tracker_mode_uses_module_default():
     )
 
 
-def test_botsort_plugin_process_serializes_live_tracking_output():
+@pytest.mark.parametrize("cfg", [{}, {"gmc_method": "none", "with_reid": False}])
+def test_botsort_plugin_process_serializes_live_tracking_output(cfg, monkeypatch):
     adapter = EvilEyeBase.create_instance("ObjectTrackingBotsort")
     adapter.set_params(
         module_id="ObjectTrackingBotsort",
         execution_mode="process",
         source_ids=[2],
         fps=5,
+        botsort_cfg=cfg,
     )
     assert adapter.init() is True
     adapter.start()
     try:
         assert adapter.is_ready(60), "tracker worker did not finish initialization"
+        if cfg.get("gmc_method") == "none":
+            def no_pixels(**kwargs):
+                pytest.fail("detection-only tracker allocated a frame segment")
+
+            monkeypatch.setattr(adapter._frame_transport, "alloc_frame", no_pixels)
         frame = _frame(2, 1)
         frame.image = np.zeros((48, 48, 3), dtype=np.uint8)
         detection = DetectionResult()
@@ -235,10 +242,65 @@ def test_botsort_plugin_process_serializes_live_tracking_output():
         assert tracks.frame_id == 1
         assert len(tracks.tracks) == 1
         assert "track_object" in tracks.tracks[0].tracking_data
-        assert output_frame.frame_id == 1
+        assert output_frame is frame
+        assert output_frame.frame_id == 1 and output_frame.image.shape == (48, 48, 3)
     finally:
         adapter.stop()
         adapter.release()
+
+
+@pytest.mark.parametrize("cfg", [
+    {}, {"gmc_method": "sparseOptFlow"}, {"gmc_method": "none", "with_reid": True},
+])
+def test_tracker_keeps_pixels_for_motion_compensation_or_reid(cfg):
+    assert not ObjectTrackingBotsort.process_frame_metadata_only({"botsort_cfg": cfg})
+
+
+def test_tracking_with_frame_dimensions_matches_pixel_path():
+    import pickle
+    from evileye.core.plugin_runtime.transport import _prepare_item_for_process, _restore_process_result
+    from evileye.object_tracker.track_update_core import parse_detections_to_boxes
+
+    def sequence(reduced):
+        tracker = ObjectTrackingBotsort()
+        state = tracker.create_state({"botsort_cfg": {"gmc_method": "none", "with_reid": False}})
+        result = []
+        for i in range(24):
+            n = i % 12
+            frame = _frame(2, n)
+            frame.connection_generation = i // 12
+            frame.time_stamp = 1000.0 + i / 10
+            frame.image = np.zeros((78, 123, 3), dtype=np.uint8)
+            detection = _detection(2, n)
+            obj = detection.detections[0]
+            obj.bounding_box = [8 + n, 8, 36 + n, 36]
+            obj.class_id, obj.confidence = 1, 0.91
+            if n == 7:
+                detection.detections = []
+            item = (detection, frame)
+            if reduced:
+                item, originals, handles = _prepare_item_for_process(item, None, i, metadata_only=True)
+                assert handles == [] and item[1].image is None and item[1].frame_handle is None
+                assert item[1]._process_image_shape == (78, 123)
+                assert item[1].connection_generation == i // 12
+                _, full = parse_detections_to_boxes(detection, frame.image)
+                _, small = parse_detections_to_boxes(detection, None, image_shape=item[1]._process_image_shape)
+                assert small.orig_shape == full.orig_shape
+                item = pickle.loads(pickle.dumps(item))
+            output = tracker.process_item(item, state)
+            if reduced:
+                output = _restore_process_result(output, originals, i)
+            tracks, restored = output
+            assert restored is frame and restored.image.shape == (78, 123, 3)
+            result.append((tracks.source_id, tracks.frame_id, tracks.time_stamp, [
+                (t.track_id, t.class_id, t.confidence, t.bounding_box) for t in tracks.tracks
+            ]))
+        tracker.close()
+        return result
+
+    baseline = sequence(False)
+    assert baseline[0][-1] and not baseline[7][-1]
+    assert sequence(True) == baseline
 
 
 def test_botsort_plugin_resets_source_tracker_on_connection_generation_change(monkeypatch):
@@ -259,7 +321,7 @@ def test_botsort_plugin_resets_source_tracker_on_connection_generation_change(mo
     monkeypatch.setattr(
         botsort_module,
         "run_tracker_update",
-        lambda tracker, _detections, _image, time_stamp=None: TrackingResultList(),
+        lambda tracker, _detections, _image, time_stamp=None, **kwargs: TrackingResultList(),
     )
     module = ObjectTrackingBotsort()
     state = module.create_state({"fps": 12}, context=None)

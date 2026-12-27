@@ -209,6 +209,7 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
         capabilities = set(registered_module.spec.capabilities or ())
         factory = registered_module.spec.factory
         self._config: dict[str, Any] = {}
+        self._process_metadata_only = False
         self._input_queue: queue.Queue = queue.Queue(maxsize=8)
         self._output_queue: queue.Queue = queue.Queue(maxsize=8)
         self._pending_items = 0
@@ -315,6 +316,7 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
         for key, value in params.items():
             if key not in reserved:
                 self._config.setdefault(key, value)
+        self._process_metadata_only = False
         self._input_queue = queue.Queue(maxsize=self._queue_size)
         self._output_queue = queue.Queue(maxsize=self._queue_size)
         self.input_queue_dropped = 0
@@ -451,6 +453,13 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
                 self._config, self.module_id, "configuration"
             )
         self.registered_module = registered
+        # A processor may opt out of pixel transport for a specific configuration.
+        # Keep the original frame in the parent for downstream consumers.
+        metadata_only = getattr(registered.spec.factory, "process_frame_metadata_only", None)
+        self._process_metadata_only = (
+            self.execution_mode == "process" and self.accepts_frame_handle
+            and callable(metadata_only) and metadata_only(self._config) is True
+        )
         return True
 
     def start(self):
@@ -718,7 +727,8 @@ class ItemModuleAdapter(_HealthMixin, EvilEyeBase):
                     process_item, frames, handles = packed_item, {}, []
                 elif self.accepts_frame_handle:
                     process_item, frames, handles = _prepare_item_for_process(
-                        item, self._frame_transport, request_id
+                        item, self._frame_transport, request_id,
+                        metadata_only=self._process_metadata_only,
                     )
                 else:
                     process_item, frames, handles = item, {}, []

@@ -35,6 +35,12 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
         self.fps = 5
         self._plugin_state = None
 
+    @staticmethod
+    def process_frame_metadata_only(config):
+        """Only detection-based tracking can run without frame pixels."""
+        cfg = config.get("botsort_cfg") or {}
+        return cfg.get("gmc_method") == "none" and cfg.get("with_reid", False) is False
+
     def create_state(self, config, context=None):
         """Create source-local trackers inside the selected runtime worker."""
         from .botsort_config import botsort_cfg_from_dict
@@ -164,12 +170,16 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
                 tracks_info.time_stamp = datetime.datetime.now()
         else:
             tracker = self._plugin_tracker_for_source(state, source_id)
-            image = self._plugin_image(frame, state)
+            shape = getattr(frame, "_process_image_shape", None)
+            if shape is not None and not self.process_frame_metadata_only(state["config"]):
+                raise ValueError("BoT-SORT requires frame pixels for this configuration")
+            image = self._plugin_image(frame, state) if shape is None else None
             tracks_info = run_tracker_update(
                 tracker,
                 detection_result,
                 image,
                 time_stamp=getattr(frame, "time_stamp", None),
+                image_shape=shape,
             )
         return tracks_info, frame
 
