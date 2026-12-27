@@ -114,6 +114,7 @@ exclude = ["tests*", "scripts*", "samples*", "configs*", "models*", "icons*", "d
 [tool.setuptools.package-data]
 "evileye" = [
     "*.json", "*.yaml", "*.yml", "*.onnx", "*.pt", "*.pth",
+    "object_tracker/trackers/cfg/botsort.yaml",
     "icons/*.svg", "models/*.pt", "models/*.onnx",
     "samples_configs/*.json", "credentials_proto.json", "database_config.json",
     "deploy_monitor/README.md",
