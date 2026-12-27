@@ -32,7 +32,9 @@ def original(tmp_path):
         },
         "pipeline": {
             "sources": [
-                {"record": record, "source_ids": ids} for ids in [[0], [1, 2], [3, 4]]
+                {"record": record, "source_ids": ids, "split": len(ids) > 1,
+                 "num_split": len(ids) if len(ids) > 1 else 0}
+                for ids in [[0], [1, 2], [3, 4]]
             ]
         },
     }
@@ -53,13 +55,22 @@ def test_preview_preserves_events_and_disables_old_cleanup_for_rollback(tmp_path
         "event_images": 180,
     }
     assert "max_dir_size_gb" not in storage
-    assert [s["queue_size"] for s in preview["pipeline"]["sources"]] == [2, 2, 2]
+    assert [s["queue_size"] for s in preview["pipeline"]["sources"]] == [2, 4, 4]
     for target in [preview, *preview["pipeline"]["sources"]]:
         assert target["record"]["retention_days"] == 30
         assert target["record"]["min_free_space_pct"] == 10
     expected = json.loads(data)
     expected["storage_monitor"]["enabled"] = False
     assert json.loads(out["config.rollback.json"]) == expected
+
+
+@pytest.mark.parametrize("index, change", [(0, {"split": True}), (1, {"split": False}), (2, {"num_split": 3})])
+def test_preview_rejects_inconsistent_split(tmp_path, index, change):
+    profile = json.loads(original(tmp_path))
+    profile["pipeline"]["sources"][index].update(change)
+    data = json.dumps(profile).encode()
+    with pytest.raises(ValueError, match="camera split"):
+        candidates(data, hashlib.sha256(data).hexdigest(), tmp_path)
 
 
 def test_preview_rejects_drift_and_wrong_archive(tmp_path):
