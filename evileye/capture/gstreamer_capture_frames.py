@@ -596,17 +596,29 @@ class GStreamerCaptureFramesMixin:
 
     def _note_capture_down(self) -> None:
         """Record a single disconnect for one outage, not for every reconnect attempt."""
-        if getattr(self, "_capture_down_since", None) is not None:
-            return
-        self._capture_down_since = time.time()
-        try:
-            self._record_disconnect(datetime.datetime.now())
-        except Exception:
-            pass
+        with self.conn_mutex:
+            self._down_generation = self._pipeline_generation
+            if getattr(self, "_capture_down_since", None) is not None:
+                return
+            self._capture_down_since = time.time()
+        self._record_disconnect(datetime.datetime.now())
 
-    def _note_capture_up(self) -> None:
-        self._capture_down_since = None
-        self._pipeline_null_abandoned = False
+    def _note_capture_up(self) -> bool:
+        """Only a sample from the replacement pipeline ends an IP outage."""
+        with self.conn_mutex:
+            recovering = getattr(self, "_capture_down_since", None) is not None
+            if recovering and getattr(self, "_down_generation", None) == self._pipeline_generation:
+                return False
+            self._capture_down_since = None
+            self._pipeline_null_abandoned = False
+            self.is_working = True
+            if recovering and self.source_type == CaptureDeviceType.IpCamera:
+                # Negotiation without a sample must not suppress a retry.
+                self._noframes_restart_last_ts = time.time()
+                self._noframes_restart_consecutive = 0
+        if recovering and self.source_type == CaptureDeviceType.IpCamera:
+            self._record_reconnect(datetime.datetime.now())
+        return True
 
     def _begin_reconnect_release(self, release_budget: float) -> None:
         """Start at most one background release(); a live one is not replaced."""
@@ -800,6 +812,15 @@ class GStreamerCaptureFramesMixin:
                     self._callback_last_log = now
 
                 # Create CaptureImage objects
+                # RTSP init sets is_working optimistically during negotiation.
+                # Confirm recovery before stamping the new frame generation,
+                # even if the ordinary first-frame branch below is skipped.
+                if self.source_type == CaptureDeviceType.IpCamera and self._capture_down_since is not None:
+                    if appsink is not self.appsink or self._appsink_generation != self._pipeline_generation:
+                        return Gst.FlowReturn.OK
+                    if not self._note_capture_up():
+                        return Gst.FlowReturn.OK
+
                 # Optimized: Increment frame_id_counter early to avoid race conditions
                 frame_id = self.frame_id_counter
                 self.frame_id_counter += 1
@@ -1164,16 +1185,10 @@ class GStreamerCaptureFramesMixin:
 
                         # CRITICAL: Always check init_ok and log failure if needed, then continue loop
                         if init_ok:
-                            timestamp = datetime.datetime.now()
-                            self.logger.info(f"Reconnected to source: {self.source_names}")
-                            # capture_down clears on the first real sample, not on init().
-                            self._record_reconnect(timestamp)
-                            try:
+                            self.logger.info("Capture reinitialized for %s", self.source_names)
+                            if self.source_type != CaptureDeviceType.IpCamera:
+                                self._record_reconnect(datetime.datetime.now())
                                 self._noframes_restart_last_ts = time.time()
-                            except Exception:
-                                pass
-                            for sub in self.subscribers:
-                                sub.update()
                             break
                         else:
                             # Log failure and continue to next attempt - THIS MUST BE REACHED

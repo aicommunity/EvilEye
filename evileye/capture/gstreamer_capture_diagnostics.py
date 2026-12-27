@@ -5,6 +5,7 @@ from __future__ import annotations
 from .gstreamer_capture_common import (
     CaptureConstants,
     Empty,
+    Full,
     Gst,
     Queue,
     threading,
@@ -235,6 +236,13 @@ class GStreamerCaptureDiagnosticsMixin:
             pass
         t = self._notify_thread
         if t and t.is_alive():
+            # Wake an idle get() without spending the remaining teardown
+            # budget on its polling timeout. A full queue is already readable.
+            if self._notify_queue is not None:
+                try:
+                    self._notify_queue.put_nowait(None)
+                except Full:
+                    pass
             try:
                 if threading.current_thread() is t:
                     return

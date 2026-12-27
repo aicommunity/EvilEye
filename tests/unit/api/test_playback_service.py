@@ -237,6 +237,31 @@ def _minimal_mp4(duration_sec: float, timescale: int = 1000) -> bytes:
     return ftyp + moov
 
 
+def test_open_part_after_midnight_does_not_hide_last_closed_part(tmp_path, monkeypatch):
+    from datetime import datetime
+    from evileye.video_recorder.session_sidecar import sidecar_path_for_segment, write_session_sidecar
+
+    start = datetime(2026, 12, 26, 14, 56, 46).timestamp()
+    monkeypatch.setenv("EVILEYE_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(svc, "_configured_segment_length_sec", lambda: 1800.0)
+    for i in range(56):
+        date, prefix = ("2026-12-26", "20261226_145639") if i < 19 else ("2026-12-27", "20261227_002526")
+        folder = tmp_path / "Streams" / date / "Cam2-Cam3"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"Cam2_{prefix}_0_{i:05d}.mp4"
+        if i in (0, 19):
+            write_session_sidecar(sidecar_path_for_segment(path), start, first_pts_ns=0)
+        path.write_bytes(_minimal_mp4(1795) if i < 55 else b"mdat" + bytes(300000))
+        modified = start + i * 1795 + (1803 if i < 55 else 244)
+        os.utime(path, (modified, modified))
+
+    rows = svc.load_segments_uncached("Cam2", date="2026-12-27")
+    assert len(rows) == 56
+    assert rows[-2]["duration_ms"] == 1795000
+    assert rows[-2]["end_ts"] == rows[-1]["start_ts"] == start + 55 * 1795
+    assert rows[-1]["playable"] is False
+
+
 def test_mp4_duration_reads_mvhd(tmp_path):
     path = tmp_path / "clip.mp4"
     path.write_bytes(_minimal_mp4(1796.353))

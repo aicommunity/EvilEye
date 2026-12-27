@@ -390,18 +390,25 @@ def _resolve_segment_starts(
             continue
         ordered = sorted(items, key=lambda item: (item[1] if item[1] is not None else 0, item[0]))
         start = session_start
+        previous_closed_idx = None
         for path, idx in ordered:
             nominal = session_start + float(idx or 0) * configured_length
             chosen = start
-            if abs(chosen - nominal) > slack:
-                chosen = nominal
-            mtime_start = _mtime_based_start(path, configured_length)
-            if mtime_start is not None and (
-                (nominal - mtime_start) > drift or (chosen - mtime_start) > drift
-            ):
-                chosen = mtime_start
-            out.append((path, chosen))
             media_dur = _plausible_media_duration(_mp4_duration_sec(path), configured_length)
+            # A growing part has no final duration. Subtracting a full slot
+            # from its mtime can move its start into the preceding, playable
+            # part and cut that part short in _assign_segment_ends.
+            follows_closed = previous_closed_idx is not None and idx == previous_closed_idx + 1
+            if not (follows_closed and media_dur is None):
+                if abs(chosen - nominal) > slack:
+                    chosen = nominal
+                mtime = _file_mtime(path)
+                if mtime is not None:
+                    mtime_start = mtime - (media_dur or configured_length)
+                    if (nominal - mtime_start) > drift or (chosen - mtime_start) > drift:
+                        chosen = mtime_start
+            out.append((path, chosen))
+            previous_closed_idx = idx if media_dur is not None else None
             if media_dur is not None:
                 start = chosen + media_dur
                 continue
