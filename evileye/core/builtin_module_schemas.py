@@ -200,7 +200,11 @@ _ROI_FEEDER = {
 
 BUILTIN_MODULE_SCHEMAS: dict[str, dict[str, Any]] = {
     "VideoCaptureOpencv": {"type": "object", "properties": _SOURCE, "additionalProperties": True},
-    "VideoCaptureGStreamer": {"type": "object", "properties": _SOURCE, "additionalProperties": True},
+    "VideoCaptureGStreamer": {
+        "type": "object",
+        "properties": {**_SOURCE, "rtsp_transport": {"type": "string", "enum": ["udp+tcp", "tcp"]}},
+        "additionalProperties": True,
+    },
     "ObjectDetectorYolo": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},
     "ObjectDetectorRtdetr": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},
     "ObjectDetectorRfdetr": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},

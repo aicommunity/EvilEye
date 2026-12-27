@@ -6,6 +6,32 @@ import evileye.capture.gstreamer_capture_pipeline as pipeline_module
 from evileye.capture.gstreamer_capture_pipeline import GStreamerCapturePipelineMixin
 
 
+def test_rtsp_tcp_is_per_source_and_survives_candidate_rebuild(monkeypatch):
+    from evileye.capture.video_capture_base import CaptureDeviceType, VideoCaptureBase
+    from evileye.capture.video_capture_gstreamer import VideoCaptureGStreamer
+
+    monkeypatch.setattr(VideoCaptureBase, "set_params_impl", lambda self: None)
+    monkeypatch.setattr(VideoCaptureBase, "get_params_impl", lambda self: {})
+    capture = SimpleNamespace(
+        params={"rtsp_transport": "tcp"}, source_type=CaptureDeviceType.IpCamera,
+        source_address="rtsp://localhost/test", username="", password="",
+        recording_params=SimpleNamespace(enabled=False), gstreamer_available=True,
+        loop_play=False, split_stream=False, num_split=0, src_coords=[],
+    )
+    instance = VideoCaptureGStreamer.__new__(VideoCaptureGStreamer)
+    instance.__dict__.update(vars(capture))
+    for _ in range(2):
+        instance.set_params_impl()
+        assert instance.get_params_impl()["rtsp_transport"] == "tcp"
+        assert all("protocols=tcp " in s for s in instance._build_pipeline_candidates())
+    instance.params = {}
+    instance.set_params_impl()
+    assert all("protocols=udp+tcp " in s for s in instance._build_pipeline_candidates())
+    instance.params = {"rtsp_transport": "invalid"}
+    with pytest.raises(ValueError):
+        instance.set_params_impl()
+
+
 class _Pipeline:
     def __init__(self, set_state_result, get_state_result=None):
         self.set_state_result = set_state_result

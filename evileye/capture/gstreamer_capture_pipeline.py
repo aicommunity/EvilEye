@@ -571,7 +571,7 @@ class GStreamerCapturePipelineMixin:
         """
         Build multiple pipeline candidates for IP cameras (H265, H264).
         Returns list of pipeline strings to try in order.
-        Uses UDP protocol by default, never switches to TCP automatically.
+        Use the configured transport on every attempt, including reconnects.
         """
         if self.source_type != CaptureDeviceType.IpCamera:
             return [self._build_pipeline()]
