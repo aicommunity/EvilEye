@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 
 import numpy as np
+import pytest
 
 from evileye.capture.video_capture_base import VideoCaptureBase
 
@@ -30,6 +31,102 @@ class _CaptureForHealth(VideoCaptureBase):
     def _retrieve_frames(self):
         pass
 
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_first_sample_after_async_init_rearms_disconnect_events(monkeypatch, split):
+    from threading import Lock
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from evileye.capture import gstreamer_capture_frames as gst_frames
+    from evileye.capture.video_capture_base import CaptureDeviceType
+
+    class LiveSource(gst_frames.GStreamerCaptureFramesMixin, _CaptureForHealth):
+        pass
+
+    monkeypatch.setattr(gst_frames, "Gst", SimpleNamespace(FlowReturn=SimpleNamespace(OK=1, ERROR=-1)))
+    s = LiveSource()
+    s.source_type = CaptureDeviceType.IpCamera
+    s.source_names = ["Cam4", "Cam5"] if split else ["Cam1"]
+    s.source_ids = [0, 1] if split else [0]
+    s.split_stream, s.src_coords, s.num_split = split, [[0, 0, 2, 2]], 2
+    s._init_time, s.source_fps, s._udp_error_count = 1, 10, 0
+    s._callback_count = s._callback_last_log = s.frame_id_counter = 0
+    s._pipeline_generation = s._appsink_generation = 1
+    s.frame_lock = Lock()
+    s.subscribers = []
+    s.appsink = Mock()
+    s._extract_frame_data = Mock(return_value=(np.zeros((2, 2, 3), dtype=np.uint8), 2, 2, None))
+    s._handle_split_stream = Mock(return_value=[Mock(), Mock()])
+    s._store_frame = Mock()
+    s._record_perf_metrics = Mock()
+    s.run_flag = True
+    s._reconnecting = False
+    s.params = {"reconnect": {"max_attempts": 2, "min_first_backoff_sec": 0}}
+    s.stop_event = Mock()
+    s.stop_event.wait.return_value = s.stop_event.is_set.return_value = False
+    s._begin_reconnect_release = Mock()
+    s._noframes_restart_last_ts = 0
+
+    def negotiate():
+        s.appsink = Mock()
+        s._pipeline_generation += 1
+        s._appsink_generation = s._pipeline_generation
+        s.is_inited = s.is_working = True
+        return True
+
+    s.init = negotiate
+    for i in (1, 2):
+        s.is_working = False
+        s._note_capture_down()
+        s._note_capture_down()
+        assert [x[2] for x in s.get_disconnects_info()] == [False]
+        old = s.appsink
+        assert s._on_new_sample(old) == 1
+        assert not s.is_working
+        assert not s.get_reconnects_info()
+        last_success = s._noframes_restart_last_ts
+        s._reconnect_loop()
+        assert s.is_inited and s.is_working
+        assert s._noframes_restart_last_ts == last_success
+        assert s._on_new_sample(old) == 1
+        assert s.get_capture_health()["capture_down_since"] is not None
+        assert not s.get_reconnects_info()
+        assert s._on_new_sample(s.appsink) == 1
+        assert s._on_new_sample(s.appsink) == 1
+        health = s.get_capture_health()
+        assert s._noframes_restart_last_ts > 0
+        assert health["capture_down_since"] is None
+        assert health["disconnect_count"] == health["reconnect_count"] == i
+        assert [x[2] for x in s.get_reconnects_info()] == [True]
+
+
+def test_idle_notify_worker_wakes_on_stop_and_drains_queue():
+    from queue import Queue
+    from threading import Event
+    from evileye.capture.gstreamer_capture_diagnostics import GStreamerCaptureDiagnosticsMixin
+
+    waiting = Event()
+    received = []
+
+    class ObservedQueue(Queue):
+        def get(self, block=True, timeout=None):
+            waiting.set()
+            item = super().get(block, timeout)
+            received.append(item)
+            return item
+
+    source = GStreamerCaptureDiagnosticsMixin()
+    source._notify_thread = None
+    source._notify_queue = ObservedQueue(maxsize=3)
+    source._notify_stop = Event()
+    source._start_notify_worker()
+    worker = source._notify_thread
+    assert waiting.wait(2)
+    source._stop_notify_worker()
+    assert received == [None]
+    assert not worker.is_alive()
+    assert source._notify_queue.unfinished_tasks == 0
 
 
 def test_capture_health_counters_persist_after_event_queues_are_drained():

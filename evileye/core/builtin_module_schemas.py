@@ -69,7 +69,11 @@ _SOURCE = {
     }, additionalProperties=True),
     "record": _nullable(_field("object", "Recording configuration.", properties={
         "enabled": _field("boolean", default=False),
-        "enabled_sources": _array("string", "Source names enabled for recording."),
+        "enabled_sources": _field(
+            ["array", "object"], "Enabled source IDs or names, or an enable flag per ID/name.",
+            items={"type": ["integer", "string"]}, additionalProperties={"type": "boolean"},
+        ),
+        "required_mount": _nullable(_field("string", "Required mount point for continuous video.")),
         "container": _field("string", default="mp4"),
         "segment_length_sec": _field("integer", minimum=1),
         "retention_days": _field("integer", minimum=0),
@@ -196,7 +200,11 @@ _ROI_FEEDER = {
 
 BUILTIN_MODULE_SCHEMAS: dict[str, dict[str, Any]] = {
     "VideoCaptureOpencv": {"type": "object", "properties": _SOURCE, "additionalProperties": True},
-    "VideoCaptureGStreamer": {"type": "object", "properties": _SOURCE, "additionalProperties": True},
+    "VideoCaptureGStreamer": {
+        "type": "object",
+        "properties": {**_SOURCE, "rtsp_transport": {"type": "string", "enum": ["udp+tcp", "tcp"]}},
+        "additionalProperties": True,
+    },
     "ObjectDetectorYolo": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},
     "ObjectDetectorRtdetr": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},
     "ObjectDetectorRfdetr": {"type": "object", "properties": _DETECTOR, "additionalProperties": True},

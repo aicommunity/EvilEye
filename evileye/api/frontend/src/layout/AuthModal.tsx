@@ -3,6 +3,7 @@ import { useAuth } from '../auth/AuthContext';
 import { Button } from '../components/ui';
 import { useToast } from '../components/ui/Toast';
 import { ApiError } from '../api';
+import { formatAuthError } from '../api/formatApiError';
 import { useI18n } from '../i18n';
 
 export function AuthModal({ open }: { open: boolean }) {
@@ -15,6 +16,7 @@ export function AuthModal({ open }: { open: boolean }) {
   const [email, setEmail] = useState('');
   const [password2, setPassword2] = useState('');
   const [busy, setBusy] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   if (!open) return null;
 
@@ -24,11 +26,14 @@ export function AuthModal({ open }: { open: boolean }) {
       return;
     }
     setBusy(true);
+    setFormError(null);
     try {
       await login(username.trim(), password);
       showSuccess(t('auth.success'));
     } catch (e) {
-      showError(e instanceof ApiError ? e.message : t('auth.loginFail'));
+      const message = e instanceof ApiError ? formatAuthError(e, t) : t('auth.loginFail');
+      setFormError(message);
+      showError(message);
     } finally {
       setBusy(false);
     }
@@ -74,6 +79,11 @@ export function AuthModal({ open }: { open: boolean }) {
           {mode === 'login' ? (
             <>
               <p className="hint">{t('auth.hintLogin')}</p>
+              {formError ? (
+                <p className="hint" role="alert">
+                  {formError}
+                </p>
+              ) : null}
               <label>{t('auth.username')}</label>
               <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
               <label>{t('auth.password')}</label>

@@ -1,10 +1,11 @@
 import datetime
 import json
+from pathlib import Path
 
 try:
     from PyQt6.QtCore import QDate, QDateTime
     from PyQt6.QtWidgets import (
-        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton,
+        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QFileDialog,
         QDateTimeEdit, QHeaderView, QLineEdit, QTableView, QStyledItemDelegate,
         QMessageBox, QTextEdit, QFormLayout, QSizePolicy, QComboBox, QCheckBox,
         QGroupBox, QMenu, QSplitter, QTabWidget, QProgressBar,
@@ -18,7 +19,7 @@ try:
 except ImportError:
     from PyQt5.QtCore import QDate, QDateTime
     from PyQt5.QtWidgets import (
-        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton,
+        QWidget, QLabel, QVBoxLayout, QHBoxLayout, QPushButton, QFileDialog,
         QDateTimeEdit, QHeaderView, QLineEdit, QTableView, QStyledItemDelegate,
         QMessageBox, QTextEdit, QFormLayout, QSizePolicy, QComboBox, QCheckBox,
         QGroupBox, QMenu, QAction, QSplitter, QTabWidget, QProgressBar,
@@ -32,6 +33,7 @@ except ImportError:
 from . import parameters_processing
 from ..dialogs import ConfigRestoreDialog, ConfigCompareDialog, JobDetailsDialog, ExportHistoryDialog
 from ...database.config_history_manager import ConfigHistoryManager
+from ...database.config_restore import read_snapshot
 
 
 class DateTimeDelegate(QStyledItemDelegate):
@@ -97,6 +99,7 @@ class JobsHistory(QWidget):
         self.setMinimumSize(1280, 720)
 
         self.last_row_db = 0
+        self.config_path = str(getattr(parent, "params_path", "") or "")
         self.data_for_update = []
         self.last_update_time = None
         self.update_rate = 10
@@ -110,6 +113,7 @@ class JobsHistory(QWidget):
 
         # Новые атрибуты для улучшенной функциональности
         self.selected_jobs = []
+        self._history = []
         self.current_project_id = None
         self.filter_status = "All"  # All, Running, Stopped, Error
         self.filter_project = "All"
@@ -168,7 +172,7 @@ class JobsHistory(QWidget):
         top_layout.addWidget(QLabel("Текущий проект:"))
         self.current_project_combo = QComboBox()
         self.current_project_combo.setMinimumWidth(200)
-        self.current_project_combo.currentTextChanged.connect(self._on_current_project_changed)
+        self.current_project_combo.currentIndexChanged.connect(self._on_current_project_changed)
         top_layout.addWidget(self.current_project_combo)
 
         # Кнопки управления проектами
@@ -218,14 +222,14 @@ class JobsHistory(QWidget):
         # Фильтр по проекту
         filters_layout.addWidget(QLabel("Проект:"))
         self.project_filter = QComboBox()
-        self.project_filter.addItems(["Все проекты"])
+        self.project_filter.addItems(["Все"])
         self.project_filter.currentTextChanged.connect(self._on_project_filter_changed)
         filters_layout.addWidget(self.project_filter)
 
         # Фильтр по статусу
         filters_layout.addWidget(QLabel("Статус:"))
         self.status_filter = QComboBox()
-        self.status_filter.addItems(["Все", "Running", "Stopped", "Error"])
+        self.status_filter.addItems(["Все", "Running", "Completed", "Terminated"])
         self.status_filter.currentTextChanged.connect(self._on_status_filter_changed)
         filters_layout.addWidget(self.status_filter)
 
@@ -243,154 +247,6 @@ class JobsHistory(QWidget):
 
         filters_layout.addStretch()
 
-    def _setup_context_menu(self):
-        """Настройка контекстного меню"""
-        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self._show_context_menu)
-
-    def _show_context_menu(self, position):
-        """Показать контекстное меню"""
-        if not self.table.indexAt(position).isValid():
-            return
-
-        menu = QMenu(self)
-
-        # Действия для выбранных элементов
-        view_details_action = QAction("Просмотр деталей", self)
-        view_details_action.triggered.connect(self._view_job_details)
-        menu.addAction(view_details_action)
-
-        view_config_action = QAction("Просмотр конфигурации", self)
-        view_config_action.triggered.connect(self._view_configuration)
-        menu.addAction(view_config_action)
-
-        menu.addSeparator()
-
-        restore_action = QAction("Восстановить конфигурацию", self)
-        restore_action.triggered.connect(self._on_restore_config_clicked)
-        menu.addAction(restore_action)
-
-        compare_action = QAction("Сравнить конфигурации", self)
-        compare_action.triggered.connect(self._on_compare_configs_clicked)
-        menu.addAction(compare_action)
-
-        menu.addSeparator()
-
-        export_action = QAction("Экспорт выбранных", self)
-        export_action.triggered.connect(self._export_selected)
-        menu.addAction(export_action)
-
-        delete_action = QAction("Удалить задачу", self)
-        delete_action.triggered.connect(self._delete_selected_jobs)
-        menu.addAction(delete_action)
-
-        menu.exec(self.table.mapToGlobal(position))
-
-    def _view_job_details(self):
-        """Просмотр деталей задачи"""
-        selection = self.table.selectionModel().selectedRows()
-        if not selection:
-            return
-
-        row = selection[0].row()
-        if hasattr(self.model, 'data_list') and row < len(self.model.data_list):
-            job_data = self.model.data_list[row]
-
-            # Создаем диалог деталей задачи
-            dialog = JobDetailsDialog(job_data, self)
-            dialog.exec()
-
-    def _view_configuration(self):
-        """Просмотр конфигурации"""
-        selection = self.table.selectionModel().selectedRows()
-        if not selection:
-            return
-
-        row = selection[0].row()
-        if hasattr(self.model, 'data_list') and row < len(self.model.data_list):
-            job_data = self.model.data_list[row]
-            config_info = job_data.get('configuration_info', {})
-
-            if config_info:
-                self.params_win.set_data(config_info)
-            else:
-                QMessageBox.information(self, "Информация", "Конфигурация недоступна для этого элемента.")
-
-    def _export_selected(self):
-        """Экспорт выбранных задач"""
-        selection = self.table.selectionModel().selectedRows()
-        if not selection:
-            QMessageBox.warning(self, "Ошибка", "Пожалуйста, выберите задачи для экспорта.")
-            return
-
-        # Получаем данные выбранных задач
-        selected_data = []
-        for selected_row in selection:
-            row = selected_row.row()
-            if hasattr(self.model, 'data_list') and row < len(self.model.data_list):
-                selected_data.append(self.model.data_list[row])
-
-        if not selected_data:
-            QMessageBox.warning(self, "Ошибка", "Не удалось получить данные выбранных задач.")
-            return
-
-        # Показываем диалог сохранения файла
-        if pyqt_version == 6:
-            from PyQt6.QtWidgets import QFileDialog
-        else:
-            from PyQt5.QtWidgets import QFileDialog
-
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Экспорт выбранных задач",
-            f"selected_jobs_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
-            "JSON файлы (*.json);;Все файлы (*)"
-        )
-
-        if file_path:
-            try:
-                with open(file_path, 'w', encoding='utf-8') as f:
-                    json.dump(selected_data, f, indent=2, ensure_ascii=False, default=str)
-
-                QMessageBox.information(
-                    self,
-                    "Успех",
-                    f"Выбранные задачи экспортированы в файл:\n{file_path}\n\n"
-                    f"Задач экспортировано: {len(selected_data)}"
-                )
-            except Exception as e:
-                QMessageBox.critical(
-                    self,
-                    "Ошибка экспорта",
-                    f"Не удалось экспортировать данные:\n{e}"
-                )
-
-    def _delete_selected_jobs(self):
-        """Удаление выбранных задач"""
-        selection = self.table.selectionModel().selectedRows()
-        if not selection:
-            return
-
-        # Подтверждение удаления
-        reply = QMessageBox.question(
-            self,
-            "Подтверждение удаления",
-            f"Вы уверены, что хотите удалить {len(selection)} выбранных задач?\n\n"
-            "Это действие нельзя отменить.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            # Здесь должна быть логика удаления задач из БД
-            QMessageBox.information(
-                self,
-                "Удаление завершено",
-                f"Удалено задач: {len(selection)}"
-            )
-
-            # Обновляем данные
-            self._load_data()
 
     def _on_project_filter_changed(self, project_name):
         """Обработчик изменения фильтра проекта"""
@@ -406,26 +262,11 @@ class JobsHistory(QWidget):
         """Обработчик изменения поискового запроса"""
         self._apply_filters()
 
-    def _apply_filters(self):
-        """Применить фильтры к данным"""
-        if not hasattr(self.model, 'data_list'):
-            return
-
-        # Здесь должна быть логика фильтрации данных
-        # Пока просто обновляем отображение
-        self.model.update_data(self.model.data_list)
-
-    def _reset_filters(self):
-        """Сбросить все фильтры"""
-        self.project_filter.setCurrentText("Все проекты")
-        self.status_filter.setCurrentText("Все")
-        self.search_edit.clear()
-        self.filter_project = "All"
-        self.filter_status = "All"
-        self._apply_filters()
 
     def _setup_table(self):
         self.table = QTableView()
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableView.SelectionMode.ExtendedSelection)
         self._setup_model()
         self.table.setModel(self.model)
         header = self.table.verticalHeader()
@@ -564,9 +405,6 @@ class JobsHistory(QWidget):
         self.current_end_time = datetime.datetime.combine(datetime.datetime.now(), datetime.time.max)
         self.model.update_data([])
 
-        # Настройка фильтров
-        self._setup_table_filters()
-
         # Настройка контекстного меню
         self._setup_context_menu()
 
@@ -638,9 +476,6 @@ class JobsHistory(QWidget):
         self.config_buttons_layout.addWidget(self.compare_configs_button)
         self.config_buttons_layout.addWidget(self.export_history_button)
         self.config_buttons_layout.addStretch()
-
-        # Подключаем сигнал изменения выбора в таблице
-        self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
 
     def showEvent(self, show_event):
         # Загружаем данные только при первом показе окна
@@ -739,6 +574,7 @@ class JobsHistory(QWidget):
             config_history_manager: Экземпляр ConfigHistoryManager
         """
         self.config_history_manager = config_history_manager
+        self._refresh_projects_list()
         # Загружаем данные при установке менеджера только если окно уже показано
         if self.isVisible() and not self.data_loaded:
             self._load_data()
@@ -750,47 +586,6 @@ class JobsHistory(QWidget):
             self._load_data()
             self.data_loaded = True
 
-    def _setup_table_filters(self):
-        """Настройка фильтров для таблицы"""
-        from PyQt6.QtWidgets import QHBoxLayout, QLabel, QComboBox, QLineEdit, QPushButton
-        from PyQt6.QtCore import Qt
-
-        # Создаем панель фильтров
-        filters_layout = QHBoxLayout()
-
-        # Фильтр по статусу
-        status_label = QLabel("Статус:")
-        self.status_filter = QComboBox()
-        self.status_filter.addItems(["Все", "Running", "Stopped", "Error", "Unknown"])
-        self.status_filter.currentTextChanged.connect(self._on_status_filter_changed)
-
-        # Фильтр по проекту
-        project_label = QLabel("Проект:")
-        self.project_filter = QComboBox()
-        self.project_filter.addItem("Все")
-        self.project_filter.currentTextChanged.connect(self._on_project_filter_changed)
-
-        # Поиск по ID
-        search_label = QLabel("Поиск:")
-        self.search_filter = QLineEdit()
-        self.search_filter.setPlaceholderText("Введите Job ID или Config ID...")
-        self.search_filter.textChanged.connect(self._apply_filters)
-
-        # Кнопка сброса фильтров
-        reset_filters_btn = QPushButton("Сбросить фильтры")
-        reset_filters_btn.clicked.connect(self._reset_filters)
-
-        filters_layout.addWidget(status_label)
-        filters_layout.addWidget(self.status_filter)
-        filters_layout.addWidget(project_label)
-        filters_layout.addWidget(self.project_filter)
-        filters_layout.addWidget(search_label)
-        filters_layout.addWidget(self.search_filter)
-        filters_layout.addWidget(reset_filters_btn)
-        filters_layout.addStretch()
-
-        # Добавляем панель фильтров в основной layout
-        self.main_layout.addLayout(filters_layout)
 
     def _setup_context_menu(self):
         """Настройка контекстного меню для таблицы"""
@@ -804,7 +599,7 @@ class JobsHistory(QWidget):
         """Показать контекстное меню"""
         from PyQt6.QtWidgets import QMenu
 
-        if self.table.itemAt(position) is None:
+        if not self.table.indexAt(position).isValid():
             return
 
         menu = QMenu(self)
@@ -842,10 +637,6 @@ class JobsHistory(QWidget):
         if len(selected_rows) > 0:
             menu.addSeparator()
 
-            # Удалить выбранные записи
-            delete_action = menu.addAction("Удалить выбранные")
-            delete_action.triggered.connect(self._delete_selected_jobs)
-
             # Экспорт выбранных
             export_selected_action = menu.addAction("Экспорт выбранных")
             export_selected_action.triggered.connect(self._export_selected_configs)
@@ -861,11 +652,7 @@ class JobsHistory(QWidget):
         self.updating_filters = True
 
         try:
-            # Получаем все данные
-            all_data = self.config_history_manager.get_config_history(
-                start_date=self.current_start_time,
-                end_date=self.current_end_time
-            )
+            all_data = self._history
 
             # Применяем фильтры
             filtered_data = []
@@ -882,7 +669,7 @@ class JobsHistory(QWidget):
                     continue
 
                 # Поиск по ID
-                search_text = self.search_filter.text().lower()
+                search_text = self.search_edit.text().lower()
                 if search_text:
                     job_id = str(item.get('job_id', '')).lower()
                     config_id = str(item.get('configuration_id', '')).lower()
@@ -903,7 +690,7 @@ class JobsHistory(QWidget):
         """Сбросить все фильтры"""
         self.status_filter.setCurrentText("Все")
         self.project_filter.setCurrentText("Все")
-        self.search_filter.clear()
+        self.search_edit.clear()
         self._apply_filters()
 
     def _update_project_filter(self, data):
@@ -968,36 +755,6 @@ class JobsHistory(QWidget):
             except Exception as e:
                 QMessageBox.critical(self, "Ошибка", f"Ошибка экспорта: {str(e)}")
 
-    def _delete_selected_jobs(self):
-        """Удалить выбранные задачи"""
-        selected_rows = set()
-        for index in self.table.selectionModel().selectedRows():
-            selected_rows.add(index.row())
-
-        if not selected_rows:
-            return
-
-        # Подтверждение удаления
-        reply = QMessageBox.question(
-            self,
-            "Подтверждение удаления",
-            f"Вы уверены, что хотите удалить {len(selected_rows)} записей?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            try:
-                for row in selected_rows:
-                    if row < len(self.model.data_list):
-                        job_data = self.model.data_list[row]
-                        job_id = job_data.get('job_id')
-                        if job_id and self.config_history_manager:
-                            self.config_history_manager.delete_job(job_id)
-
-                QMessageBox.information(self, "Успех", "Записи успешно удалены")
-                self._load_data()
-            except Exception as e:
-                QMessageBox.critical(self, "Ошибка", f"Ошибка удаления: {str(e)}")
 
     def _export_selected_configs(self):
         """Экспорт выбранных конфигураций"""
@@ -1037,132 +794,80 @@ class JobsHistory(QWidget):
                 QMessageBox.critical(self, "Ошибка", f"Ошибка экспорта: {str(e)}")
 
     def _load_data(self):
-        """Загружает данные из ConfigHistoryManager."""
-        if hasattr(self, 'config_history_manager') and self.config_history_manager:
-            try:
-                # Получаем историю конфигураций
-                config_history = self.config_history_manager.get_config_history(
-                    start_date=self.current_start_time,
-                    end_date=self.current_end_time,
-                    limit=100
-                )
-
-                # Обновляем модель данных
-                if hasattr(self.model, 'update_data'):
-                    self.model.update_data(config_history)
-
-                # Применяем фильтры если они настроены
-                if hasattr(self, 'status_filter'):
-                    self._apply_filters()
-
-            except Exception as e:
-                print(f"Error loading data: {e}")
-                # В случае ошибки показываем пустую таблицу
-                if hasattr(self.model, 'update_data'):
-                    self.model.update_data([])
+        if not self.config_history_manager:
+            return
+        try:
+            self._history = self.config_history_manager.get_config_history(
+                start_date=self.current_start_time, end_date=self.current_end_time,
+                project_id=self.current_project_id, limit=100,
+            )
+            self._apply_filters()
+        except Exception as exc:
+            self._history = []
+            self.model.update_data([])
+            QMessageBox.warning(self, "Ошибка загрузки истории", str(exc))
 
     @pyqtSlot()
     def _on_selection_changed(self):
-        """Обработка изменения выбора в таблице."""
-        selection = self.table.selectionModel().selectedRows()
+        count = len(self.table.selectionModel().selectedRows())
+        self.restore_config_button.setEnabled(count == 1)
+        self.compare_configs_button.setEnabled(count == 2)
 
-        # Включаем/выключаем кнопки в зависимости от выбора
-        has_selection = len(selection) > 0
-        self.restore_config_button.setEnabled(has_selection)
-
-        # Для сравнения нужно минимум 2 выбранные строки
-        has_multiple_selection = len(selection) >= 2
-        self.compare_configs_button.setEnabled(has_multiple_selection)
+    def _selected_versions(self, count):
+        rows = sorted(index.row() for index in self.table.selectionModel().selectedRows())
+        if self.config_history_manager is None or len(rows) != count:
+            raise ValueError(f"Выберите записей в истории — {count}")
+        ids = [self.model.data_list[row].get("job_id") for row in rows]
+        if len(set(ids)) != count or any(type(i) is not int or i <= 0 for i in ids):
+            raise ValueError("Некорректные номера заданий")
+        versions = [self.config_history_manager.get_config_by_job_id(i) for i in ids]
+        if any(not v or not isinstance(v.get("configuration_info"), dict) for v in versions):
+            raise ValueError("Конфигурация выбранного задания недоступна")
+        return versions
 
     @pyqtSlot()
     def _on_restore_config_clicked(self):
-        """Обработка нажатия кнопки восстановления конфигурации."""
-        if not self.config_history_manager:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "ConfigHistoryManager не инициализирован."
+        try:
+            version, = self._selected_versions(1)
+            self._restore_version(version)
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка восстановления", str(exc))
+
+    def _restore_version(self, version):
+        try:
+            job_id = version["job_id"]
+            filename, _ = QFileDialog.getSaveFileName(
+                self, "Файл для восстановления", self.config_path or f"job_{job_id}.json",
+                "Конфигурации (*.json)",
             )
-            return
+            if not filename:
+                return
+            current, revision = read_snapshot(Path(filename))
 
-        selection = self.table.selectionModel().selectedRows()
-        if not selection:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "Пожалуйста, выберите конфигурацию для восстановления."
-            )
-            return
+            def restore():
+                return self.config_history_manager.restore_configuration(
+                    job_id, filename, create_backup=True, expected_revision=revision,
+                    expected_configuration=version["configuration_info"],
+                )
 
-        # Берем первую выбранную строку
-        row = selection[0].row()
-        job_id = self.model.data(self.model.index(row, 1))  # Job ID в колонке 1
-
-        if not job_id:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "Не удалось получить Job ID для выбранной конфигурации."
-            )
-            return
-
-        # Получаем информацию о конфигурации
-        config_info = self.config_history_manager.get_config_by_job_id(job_id)
-        if not config_info:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                f"Не удалось получить информацию о конфигурации для Job ID: {job_id}"
-            )
-            return
-
-        # Показываем диалог восстановления
-        dialog = ConfigRestoreDialog(config_info, self)
-        dialog.config_restored.connect(self._on_config_restored)
-        dialog.exec()
+            dialog = ConfigRestoreDialog(version, current, self, target_path=filename, restore_file=restore)
+            dialog.config_restored.connect(self._on_config_restored)
+            dialog.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка восстановления", str(exc))
 
     @pyqtSlot()
     def _on_compare_configs_clicked(self):
-        """Обработка нажатия кнопки сравнения конфигураций."""
-        if not self.config_history_manager:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "ConfigHistoryManager не инициализирован."
+        try:
+            left, right = self._selected_versions(2)
+            dialog = ConfigCompareDialog(
+                left["configuration_info"], right["configuration_info"],
+                f"Задание {left['job_id']}", f"Задание {right['job_id']}", parent=self,
             )
-            return
-
-        selection = self.table.selectionModel().selectedRows()
-        if len(selection) < 2:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "Пожалуйста, выберите минимум 2 конфигурации для сравнения."
-            )
-            return
-
-        # Получаем Job ID для выбранных строк
-        job_ids = []
-        for selected_row in selection[:2]:  # Берем только первые 2
-            row = selected_row.row()
-            job_id = self.model.data(self.model.index(row, 1))
-            if job_id:
-                job_ids.append(job_id)
-
-        if len(job_ids) < 2:
-            QMessageBox.warning(
-                self,
-                "Ошибка",
-                "Не удалось получить Job ID для выбранных конфигураций."
-            )
-            return
-
-        # Получаем историю конфигураций для диалога сравнения
-        config_history = self.config_history_manager.get_config_history(limit=100)
-
-        # Показываем диалог сравнения
-        dialog = ConfigCompareDialog(config_history, self)
-        dialog.exec()
+            if dialog.exec() and dialog.selected_source:
+                self._restore_version(left if dialog.selected_source == dialog.config1_name else right)
+        except Exception as exc:
+            QMessageBox.warning(self, "Ошибка сравнения", str(exc))
 
     @pyqtSlot()
     def _on_export_history_clicked(self):
@@ -1182,6 +887,9 @@ class JobsHistory(QWidget):
     @pyqtSlot(dict)
     def _on_config_restored(self, restore_data: dict):
         """Обработка успешного восстановления конфигурации."""
+        if not restore_data.get("success") or not restore_data.get("target_path"):
+            QMessageBox.warning(self, "Ошибка восстановления", restore_data.get("error") or "Запись не подтверждена")
+            return
         job_id = restore_data.get('job_id')
         target_path = restore_data.get('target_path')
         backup_path = restore_data.get('backup_path')
@@ -1193,8 +901,7 @@ class JobsHistory(QWidget):
         if backup_path:
             message += f"Резервная копия: {backup_path}\n"
 
-        if restore_data.get('restart_pipeline'):
-            message += "\n⚠️ Не забудьте перезапустить pipeline для применения изменений."
+        message += "\nЧтобы применить изменения, откройте сохранённую конфигурацию заново."
 
         QMessageBox.information(
             self,
@@ -1218,7 +925,7 @@ class JobsHistory(QWidget):
             # Получаем список проектов из базы данных
             projects = self.config_history_manager.get_projects_list()
 
-            # Очищаем комбобокс
+            selected = self.current_project_id
             self.current_project_combo.clear()
 
             # Добавляем "Все проекты"
@@ -1230,8 +937,11 @@ class JobsHistory(QWidget):
                 project_name = project.get('project_name', f'Project {project_id}')
                 self.current_project_combo.addItem(project_name, project_id)
 
-            # Обновляем статистику
+            index = self.current_project_combo.findData(selected) if selected else 0
+            self.current_project_combo.setCurrentIndex(max(0, index))
             self._update_project_statistics()
+            if self.isVisible():
+                self._load_data()
 
         except Exception as e:
             print(f"Error refreshing projects list: {e}")
@@ -1239,20 +949,14 @@ class JobsHistory(QWidget):
         finally:
             self._refreshing_projects = False
 
-    def _on_current_project_changed(self, project_name):
+    def _on_current_project_changed(self, index):
         """Обработка изменения текущего проекта"""
-        if project_name == "Все проекты":
-            self.current_project_id = None
-        else:
-            # Получаем project_id из данных комбобокса
-            current_index = self.current_project_combo.currentIndex()
-            self.current_project_id = self.current_project_combo.itemData(current_index)
-
-        # Обновляем статистику
+        self.current_project_id = self.current_project_combo.itemData(index) if index > 0 else None
+        if getattr(self, "_refreshing_projects", False):
+            return
         self._update_project_statistics()
-
-        # Применяем фильтры
-        self._apply_filters()
+        if self.isVisible():
+            self._load_data()
 
     def _create_new_project(self):
         """Создать новый проект"""
@@ -1398,7 +1102,7 @@ class JobsHistory(QWidget):
             self,
             "Подтверждение удаления",
             f"Вы уверены, что хотите удалить проект '{project_name}'?\n\n"
-            f"Это действие нельзя отменить. Все связанные задачи будут помечены как 'без проекта'.",
+            "Удалить можно только пустой проект. Задания и события будут сохранены.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )

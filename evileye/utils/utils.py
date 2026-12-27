@@ -19,7 +19,6 @@ _track_line_diag_state = {
     "fallback_current": 0,
 }
 
-from sympy.multipledispatch.dispatcher import source
 
 
 def get_project_root() -> Path:

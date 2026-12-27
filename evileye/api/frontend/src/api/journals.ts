@@ -47,9 +47,16 @@ export const journalsApi = {
   compareHistory(a: number, b: number, opts?: RequestOptions) {
     return request<Record<string, unknown>>(`/journals/config-history/compare?a=${a}&b=${b}`, opts);
   },
-  restoreHistory(jobId: number, targetName: string, opts?: RequestOptions) {
-    return request<Record<string, unknown>>(
-      `/journals/config-history/${jobId}/restore?target_name=${encodeURIComponent(targetName)}`,
+  historyRevision(targetName: string, opts?: RequestOptions) {
+    const query = new URLSearchParams({ target_name: targetName });
+    return request<{ revision: string }>(`/journals/config-history/revision?${query}`, {
+      ...opts, cache: 'no-store',
+    });
+  },
+  restoreHistory(jobId: number, targetName: string, expectedRevision: string, opts?: RequestOptions) {
+    const query = new URLSearchParams({ target_name: targetName, expected_revision: expectedRevision });
+    return request<{ success: boolean; revision: string }>(
+      `/journals/config-history/${jobId}/restore?${query}`,
       { method: 'POST', ...opts },
     );
   },

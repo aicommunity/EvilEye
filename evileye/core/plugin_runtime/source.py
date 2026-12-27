@@ -339,7 +339,8 @@ class SourceModuleAdapter(_HealthMixin, EvilEyeBase):
                 return True
             except queue.Full:
                 continue
-        self._mark_degraded("source stopped before an item could be delivered")
+        # stop() may interrupt either a read or a full queue. The consumer has
+        # already stopped. Read/close errors and stuck workers are handled separately.
         return False
 
     def _read_thread(self):

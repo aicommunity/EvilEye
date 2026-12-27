@@ -6,9 +6,12 @@ auto-restarts on failure. This is **not** part of the detection pipeline.
 ## Layout
 
 ```
-deploy/monitor/                 # in the EvilEye git repo (source of truth)
+evileye/deploy_monitor/         # packaged implementation
+├── linux_watchdog.py           # health, restart policy and readiness
+├── probes.py                   # processes, volumes, heartbeat and recordings
 ├── scripts/                    # health_check, restart, install_timer, ...
 └── systemd/                    # unit templates (install_timer expands them)
+deploy/monitor/                 # checkout mirror checked in test_watchdog_linux.py
 
 <site>/                         # runtime deploy directory (e.g. EvilEyeDeploy)
 ├── configs/
@@ -31,7 +34,7 @@ deploy/monitor/                 # in the EvilEye git repo (source of truth)
 ## Install on a new machine
 
 ```bash
-# 1. Prepare a site directory
+# 1. Activate the Python environment that contains this EvilEye build.
 mkdir -p /path/to/site && cd /path/to/site
 evileye deploy
 # → creates credentials.json, configs/, logs/, monitor/ (scripts + systemd templates)
@@ -59,12 +62,19 @@ DISPLAY=:1 \
 - copy scripts into `$DEPLOY_DIR/monitor/scripts`
 - write `~/.config/systemd/user/evileye-watchdog.{service,timer}`
 - set **`KillMode=process`** (required — without it, oneshot kills EvilEye on exit)
-- enable the 5-minute timer and morning report
+- enable the 5-minute timer, 10-second event check and morning report
+
+After upgrading the package, run `evileye watchdog-install --config poly-cameras-gst.json`
+again from the site to refresh the scripts and units. Set the thresholds below
+before installation. Each systemd user owns one set of these timers.
+Run `evileye watchdog-uninstall` from the same site to disable all three
+timers and remove their units. The site, pipeline and incident history remain.
+If another site owns a unit the uninstall stops before removing any units.
 
 ## Manual commands
 
 ```bash
-export DEPLOY_DIR=/path/to/site MONITOR_DIR=/path/to/site/monitor
+export DEPLOY_DIR=/path/to/site MONITOR_DIR=/path/to/site/monitor CONFIG_NAME=poly-cameras-gst.json
 
 $MONITOR_DIR/scripts/health_check.sh
 $MONITOR_DIR/scripts/restart_evileye.sh "manual"
@@ -76,17 +86,42 @@ systemctl --user status evileye-watchdog.timer
 
 1. **`KillMode=process`** on the watchdog oneshot — default `control-group` caused a
    multi-week restart storm (process started, service exited, systemd killed EvilEye).
-2. **`restart_evileye.sh`** launches via `systemd-run --user --scope --unit=evileye-run-<stem>
-   --no-block` when available (per-config scope; legacy `evileye-run.scope` cleared on restart),
-   and requires a boot marker (`GUI shown` / `Starting main application loop`) before
-   declaring Restart OK.
+2. The watchdog checks available blocks, inodes and write access at the journal
+   and configured recording destinations. Process-based pipelines also require
+   space in `/dev/shm`. A shortage inhibits a restart before the old process
+   is stopped. These small operating reserves are independent of retention.
 3. Paths are env-driven (`DEPLOY_DIR`, `MONITOR_DIR`, `CONFIG_NAME`) — no hardcoded
    `/home/user/...` in the package scripts.
 4. **`health_check.sh`** appends a memory snapshot to `monitor/memory_journal.jsonl`
    (RSS/PSS for parent, det-mp, tracker, host swap). Use it to distinguish leak vs
    high steady-state after config changes.
-5. Direct CLI detach (`evileye pipeline start --detach` / `pipeline restart`) uses the same
-   per-config scope naming so stop/restart of one config does not tear down another.
+5. Restart targets the site and config by exact command-line arguments and
+   stops only their processes and identified descendants. The launcher uses
+   `evileye pipeline start --detach`. A successful startup requires the same
+   live child, two distinct valid heartbeats and a growing video when continuous
+   recording is enabled. Log freshness and detection timestamps are separate
+   diagnostics. A quiet scene alone cannot cause a restart.
+6. Follow `monitor/journal.jsonl` for `opened`, `ongoing` and `recovered`.
+   One failure produces one incident bundle. The identifier stays in
+   `monitor/.incident-<stem>.json` until progress resumes. A grace period,
+   a single heartbeat or a touched index file cannot close the incident.
+   Consecutive attempts back off from five minutes to one hour. Repeated
+   preflight failures leave the running process alone.
+
+## Recording during a storage outage
+
+The GStreamer source checks its recording destination independently. With
+less than 64 MiB free, no free inodes, a missing required mount or a write
+failure it can capture without continuous recording. An error on the running
+sink requests a normal reconnect for that source. This can briefly interrupt
+that camera. The previous fragment may be incomplete.
+
+Live sources check again after 60 seconds. Resuming recording requires
+128 MiB free and a writable volume, checked again after teardown. Repeated
+sink failures increase the delay up to one hour. File sources retry recording
+on their next initialization. These capture thresholds are independent of
+the configurable watchdog reserves below. Verify a new clip grows after
+recovery before closing the incident.
 
 ## Memory budget (≈62 GB hosts / poly-cameras)
 
@@ -120,4 +155,9 @@ Target: EvilEye tree PSS **&lt; ~20 GB**, host swap used **&lt; ~5 GB** in stead
 | `EVILEYE_PIPELINE_MEMORY_MAX` | systemd scope MemoryMax for pipeline (`systemd-run`) | `45G` |
 | `EVILEYE_PIPELINE_MEMORY_HIGH` | systemd scope MemoryHigh for pipeline | `35G` |
 | `EVILEYE_PERF_DIAG` | Periodic PerfDiag / MemoryAttr logging in main | off |
-| `DETECTION_STALE_SEC` | Restart if Streams fresh but `objects_found.json` older than N sec | `600` |
+| `DETECTION_STALE_SEC` | Detection journal diagnostic when streams are fresh, seconds | `600` |
+| `EVILEYE_WATCHDOG_SHM_MIN_MIB` | Required available shared memory for process workers, MiB | `128` |
+| `EVILEYE_WATCHDOG_DATA_MIN_MIB` | Required available space per output volume, MiB | `64` |
+| `RESTART_BACKOFF_BASE_SEC` / `RESTART_BACKOFF_MAX_SEC` | Initial and maximum retry delays, capped at 3600 seconds | `300` / `3600` |
+| `BOOT_WAIT_SEC` / `POST_BOOT_SETTLE_SEC` | Startup timeout and minimum observation after first healthy heartbeat, seconds | `120` / `20` |
+| `EVILEYE_WATCHDOG_PYTHON` | Python interpreter used by installed timers | active Python |

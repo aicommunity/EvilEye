@@ -106,6 +106,7 @@ export function ConfigStudio({
   const [dirty, setDirty] = useState(false);
   const [fullJson, setFullJson] = useState('{}');
   const [sourceId, setSourceId] = useState(0);
+  const [historyVersion, setHistoryVersion] = useState(0);
 
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeId), [tabs, activeId]);
   const activePath = activeTab?.path ?? activeId;
@@ -156,7 +157,7 @@ export function ConfigStudio({
         showError(e instanceof Error ? e.message : t('common.error'));
       }
     })();
-  }, [name, showError, specialIds]);
+  }, [name, showError, specialIds, historyVersion]);
 
   useEffect(() => {
     if (!name || !activeId || specialIds.includes(activeId)) return;
@@ -371,7 +372,15 @@ export function ConfigStudio({
             onChange={(text) => setDirty(text !== fullJson)}
           />
         ) : activeId === 'history' ? (
-          <ConfigHistoryPanel configName={name} />
+          <ConfigHistoryPanel
+            key={name}
+            configName={name}
+            readOnly={!canEdit}
+            onRestored={() => {
+              markPendingApply(true);
+              setHistoryVersion((v) => v + 1);
+            }}
+          />
         ) : activeId === 'roi' ? (
           <RoiCanvas
             configName={name}

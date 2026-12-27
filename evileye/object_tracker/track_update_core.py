@@ -11,10 +11,14 @@ from ..object_detector.object_detection_base import DetectionResultList
 from .tracking_results import TrackingResult, TrackingResultList
 
 
-def parse_detections_to_boxes(det_info: DetectionResultList | dict, image: np.ndarray):
+def parse_detections_to_boxes(
+    det_info: DetectionResultList | dict, image: np.ndarray | None, *, image_shape=None
+):
     """Build ultralytics Boxes from detection list (thread + MP worker)."""
-    if image is None:
+    if image is None and image_shape is None:
         raise ValueError("image cannot be None")
+    height, width = image.shape[:2] if image is not None else image_shape
+    orig_shape = (width, height)
 
     cam_id = det_info.source_id if hasattr(det_info, "source_id") else None
     objects = det_info.detections if hasattr(det_info, "detections") else None
@@ -26,7 +30,6 @@ def parse_detections_to_boxes(det_info: DetectionResultList | dict, image: np.nd
 
     if len(objects) == 0:
         boxes_array = np.empty((0, 6), dtype=np.float32)
-        orig_shape = (image.shape[1], image.shape[0])
         return cam_id, Boxes(boxes_array, orig_shape)
 
     num_objects = len(objects)
@@ -48,18 +51,19 @@ def parse_detections_to_boxes(det_info: DetectionResultList | dict, image: np.nd
         class_ids[i] = cls_id
 
     boxes_array = np.concatenate([bboxes_xyxy, confidences, class_ids], axis=1)
-    orig_shape = (image.shape[1], image.shape[0])
     return cam_id, Boxes(boxes_array, orig_shape)
 
 
 def run_tracker_update(
     tracker,
     det_info: DetectionResultList,
-    image_np: np.ndarray,
+    image_np: np.ndarray | None,
     time_stamp=None,
+    *,
+    image_shape=None,
 ) -> TrackingResultList:
     """Run BoT-SORT update and build TrackingResultList."""
-    cam_id, boxes = parse_detections_to_boxes(det_info, image_np)
+    cam_id, boxes = parse_detections_to_boxes(det_info, image_np, image_shape=image_shape)
     tracks = tracker.update(boxes, image_np)
 
     tracks_info = TrackingResultList()

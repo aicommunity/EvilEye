@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 from multiprocessing import shared_memory
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .frame_memory import (
+    PROCESS_BUDGET, FrameCapacityError, FrameMemoryBudget,
+    reserve_pages, segment_name, sweep_on_pressure,
+)
 
 
 @dataclass(frozen=True)
@@ -17,6 +23,7 @@ class FrameHandle:
     dtype: str
     stride: Tuple[int, ...]
     timestamp: float
+    generation: int = 0
 
 
 def _pool_max_free_default() -> int:
@@ -38,8 +45,17 @@ class SharedFrameTransport:
     (request completion / worker envelope received).
     """
 
-    def __init__(self, pool_segments: bool = False, pool_max_free: Optional[int] = None):
-        self._segments: Dict[str, shared_memory.SharedMemory] = {}
+    def __init__(
+        self, pool_segments: bool = False, pool_max_free: Optional[int] = None,
+        *, budget: FrameMemoryBudget = PROCESS_BUDGET,
+    ):
+        self._segments: Dict[str, tuple[shared_memory.SharedMemory, FrameHandle]] = {}
+        self._transferred: set[str] = set()
+        self._budget = budget
+        self._generation = 0
+        self._retry_after = 0.0
+        self._failures = self._reused = 0
+        self._active_bytes = self._idle_bytes = 0
         self._lock = Lock()
         self._pool_enabled = bool(pool_segments)
         self._pool_max_free = (
@@ -48,37 +64,74 @@ class SharedFrameTransport:
         # Idle segments available for reuse, keyed by (shape, dtype).
         self._free_segments: Dict[Tuple[Tuple[int, ...], str], List[shared_memory.SharedMemory]] = {}
 
+    def _allocate(self, size: int) -> shared_memory.SharedMemory:
+        if self._retry_after > time.monotonic():
+            raise FrameCapacityError("frame SHM allocation cooling down")
+        try:
+            self._budget.acquire(size)
+        except FrameCapacityError:
+            if not self._idle_bytes:
+                raise
+            self._clear_pool()
+            self._budget.acquire(size)
+        shm = None
+        try:
+            shm = shared_memory.SharedMemory(name=segment_name(), create=True, size=size)
+            reserve_pages(shm, size)
+            return shm
+        except BaseException as exc:
+            if shm is not None:
+                self._close_quietly(shm)
+            self._budget.release(size)
+            if isinstance(exc, (OSError, MemoryError, FrameCapacityError)):
+                self._clear_pool()
+                sweep_on_pressure()
+                self._retry_after = time.monotonic() + 0.25
+                raise FrameCapacityError(f"cannot reserve {size} frame SHM bytes: {exc}") from exc
+            raise
+
     def alloc_frame(self, image: np.ndarray, frame_id: int, timestamp: float) -> FrameHandle:
         arr = np.ascontiguousarray(image)
-        shm = None
-        if self._pool_enabled:
-            key = (arr.shape, str(arr.dtype))
-            with self._lock:
-                free_list = self._free_segments.get(key)
-                while shm is None and free_list:
-                    candidate = free_list.pop()
-                    if candidate.size < arr.nbytes:
-                        # Stale/small segment (e.g. resolution change): drop it.
-                        self._close_quietly(candidate)
-                        continue
-                    shm = candidate
-                if shm is not None:
-                    # Segment is active again until release_frame().
-                    self._segments[shm.name] = shm
-        if shm is None:
-            shm = shared_memory.SharedMemory(create=True, size=arr.nbytes)
-            with self._lock:
-                self._segments[shm.name] = shm
-        view = np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf)
-        view[:] = arr
-        return FrameHandle(
-            frame_id=frame_id,
-            shm_name=shm.name,
-            shape=arr.shape,
-            dtype=str(arr.dtype),
-            stride=arr.strides,
-            timestamp=float(timestamp),
-        )
+        if not arr.nbytes or arr.dtype.hasobject:
+            raise ValueError("frame must be a non-empty numeric array")
+        key = (arr.shape, str(arr.dtype))
+        # A concurrent shutdown must not unmap a segment while numpy is
+        # copying into it. Other transports can still copy independently.
+        with self._lock:
+            free = self._free_segments.get(key)
+            if free:
+                shm = free.pop()
+                self._budget.reuse(shm.size)
+                self._idle_bytes -= shm.size
+                self._reused += 1
+            else:
+                try:
+                    shm = self._allocate(arr.nbytes)
+                except FrameCapacityError:
+                    self._failures += 1
+                    raise
+            try:
+                np.ndarray(arr.shape, dtype=arr.dtype, buffer=shm.buf)[...] = arr
+                self._generation += 1
+                handle = FrameHandle(
+                    frame_id=frame_id, shm_name=shm.name, shape=arr.shape, dtype=key[1],
+                    stride=arr.strides, timestamp=float(timestamp), generation=self._generation,
+                )
+                self._segments[shm.name] = (shm, handle)
+                self._active_bytes += shm.size
+                return handle
+            except BaseException:
+                self._close_quietly(shm)
+                self._budget.release(shm.size)
+                raise
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "active_segments": len(self._segments), "active_bytes": self._active_bytes,
+                "idle_bytes": self._idle_bytes, "reuse_count": self._reused,
+                "capacity_drops": self._failures, **self._budget.stats(),
+            }
 
     @staticmethod
     def _close_quietly(shm: shared_memory.SharedMemory) -> None:
@@ -110,8 +163,10 @@ class SharedFrameTransport:
         pinned until the consumer acknowledges the transfer; then call
         ``release_frame`` (or ``release_all_owned``). The consumer unlinks the name.
         """
-        # Keep the SharedMemory object in _segments as a cross-platform pin.
-        return
+        with self._lock:
+            entry = self._segments.get(handle.shm_name)
+            if entry is not None and entry[1] == handle:
+                self._transferred.add(handle.shm_name)
 
     def consume_frame(self, handle: FrameHandle) -> Optional[np.ndarray]:
         """Copy pixels from a foreign handle and unlink the segment (IPC consumer).
@@ -143,42 +198,42 @@ class SharedFrameTransport:
 
     def release_frame(self, handle: FrameHandle) -> None:
         with self._lock:
-            shm = self._segments.pop(handle.shm_name, None)
-            if shm is not None and self._pool_enabled:
+            entry = self._segments.get(handle.shm_name)
+            if entry is None or entry[1] != handle:
+                # Duplicate, foreign, or late ACK for a previous pool generation.
+                return
+            shm, _ = self._segments.pop(handle.shm_name)
+            self._active_bytes -= shm.size
+            transferred = handle.shm_name in self._transferred
+            self._transferred.discard(handle.shm_name)
+            if self._pool_enabled and not transferred and self._pool_max_free:
                 key = (handle.shape, handle.dtype)
-                free_list = self._free_segments.setdefault(key, [])
-                if len(free_list) < self._pool_max_free:
-                    free_list.append(shm)
+                if (len(self._free_segments.get(key, ())) < self._pool_max_free
+                        and self._budget.park(shm.size)):
+                    self._free_segments.setdefault(key, []).append(shm)
+                    self._idle_bytes += shm.size
                     return
-        if shm is not None:
-            self._close_quietly(shm)
-            return
-        try:
-            shm = shared_memory.SharedMemory(name=handle.shm_name)
-        except FileNotFoundError:
-            return
-        try:
-            try:
-                shm.unlink()
-            except FileNotFoundError:
-                pass
-        finally:
-            try:
-                shm.close()
-            except Exception:
-                pass
+        self._close_quietly(shm)
+        self._budget.release(shm.size)
+
+    def _clear_pool(self) -> None:
+        for segments in self._free_segments.values():
+            for shm in segments:
+                self._close_quietly(shm)
+        self._free_segments.clear()
+        self._budget.release(self._idle_bytes, idle=True)
+        self._idle_bytes = 0
 
     def release_all_owned(self) -> None:
         """Close and unlink all segments owned by this transport instance."""
         with self._lock:
-            owned = list(self._segments.values())
-            free_lists = [seg for lst in self._free_segments.values() for seg in lst]
+            self._clear_pool()
+            for shm, _ in self._segments.values():
+                self._close_quietly(shm)
             self._segments.clear()
-            self._free_segments.clear()
-        for shm in owned:
-            self._close_quietly(shm)
-        for shm in free_lists:
-            self._close_quietly(shm)
+            self._transferred.clear()
+            self._budget.release(self._active_bytes)
+            self._active_bytes = 0
 
 
 def materialize_payload_item(

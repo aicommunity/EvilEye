@@ -88,6 +88,69 @@ def test_stop_with_pipeline_sends_eos_before_disabling_recording_branch(tmp_path
     assert recorder._refs is None
 
 
+@pytest.mark.parametrize("outcome", ["closed", "eof", "timeout", "error", "rejected", "other_pipeline", "empty"])
+def test_normal_stop_requires_pipeline_eos_before_null(monkeypatch, outcome):
+    from threading import Event, RLock
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from evileye.capture import gstreamer_capture_pipeline as gst_capture
+
+    trace = []
+    gst = SimpleNamespace(SECOND=10**9, Event=SimpleNamespace(new_eos=lambda: "eos"),
+                          MessageType=SimpleNamespace(EOS=1, ERROR=2))
+    monkeypatch.setattr(gst_capture, "Gst", gst)
+    capture = gst_capture.GStreamerCapturePipelineMixin()
+    capture.logger = Mock()
+    capture.source_names = ["Cam1"]
+    capture.pipeline_lock = RLock()
+    capture._pipeline_generation = 3
+    capture.stop_event = Event()
+    capture.stop_event.set()
+    capture.pipeline = pipeline = Mock()
+    capture.bus = bus = Mock()
+    capture.appsink = None
+    capture._bus_handler_id = 1
+    capture._appsink_handler_id = None
+    capture._orphan_gst_native = Mock()
+    capture._pipeline_has_attached_splitmux = lambda _: True
+    capture._set_gst_state_null_bounded = lambda *a, **k: trace.append("null") or True
+    capture._gst_continuous_recorder = recorder = GstContinuousRecorder()
+    recorder._refs = Mock()
+    recorder._session_has_buffer = outcome != "empty"
+    recorder._detach_recording_branch_preserving_splitmux = Mock(return_value=False)
+    capture._eos_generation = 3 if outcome == "eof" else 2
+    pad = pipeline.get_by_name.return_value.get_static_pad.return_value
+    pad.send_event.side_effect = lambda event: trace.append(event) or outcome != "rejected"
+    bus.remove_signal_watch.side_effect = lambda: trace.append("unwatch")
+    bus.set_flushing.side_effect = lambda *_: trace.append("flush")
+
+    def receive(timeout, mask):
+        trace.append("wait")
+        assert 0 < timeout <= gst.SECOND and mask == 3
+        if outcome != "timeout":
+            return SimpleNamespace(type=2 if outcome == "error" else 1,
+                                   src=object() if outcome == "other_pipeline" else pipeline)
+
+    bus.timed_pop_filtered.side_effect = receive
+    state = capture._detach_pipeline_state("release")
+    capture._native_teardown_body(state, join_main_loop=False)
+
+    assert recorder._refs is None
+    if outcome == "empty":
+        pad.send_event.assert_not_called()
+        bus.timed_pop_filtered.assert_not_called()
+    if outcome in ("closed", "eof"):
+        expected = ["eos", "wait"] if outcome == "closed" else []
+        assert trace == ["unwatch", *expected, "flush", "null"]
+        recorder._detach_recording_branch_preserving_splitmux.assert_not_called()
+        capture._orphan_gst_native.assert_not_called()
+    else:
+        assert "null" not in trace
+        recorder._detach_recording_branch_preserving_splitmux.assert_called_once()
+        capture._orphan_gst_native.assert_called_once()
+
+
 def test_native_teardown_nulls_pipeline_after_splitmux_detach():
     """After recorder detaches splitmux, capture teardown must NULL the RTSP pipeline."""
     from threading import Event, Lock, RLock

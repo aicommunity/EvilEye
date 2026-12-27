@@ -1,6 +1,6 @@
 
 from .database_controller_pg import DatabaseControllerPg
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import QueryType, EventType
 from ..utils.utils import dumps_object_data
 import copy
@@ -12,7 +12,7 @@ from psycopg2 import sql
 from .event_image_writer import EventImageWriter
 
 
-class DatabaseAdapterObjects(DatabaseAdapterBase):
+class DatabaseAdapterObjects(PreparedDatabaseAdapter):
     def __init__(self, db_controller):
         super().__init__(db_controller)
         self.image_dir = self.db_params['image_dir']
@@ -44,7 +44,7 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
         except Exception:
             return last_image
 
-    def _insert_impl(self, obj):
+    def _prepare_insert(self, obj):
         fields, data, preview_path, frame_path = self._prepare_for_saving(obj)
         query_type = QueryType.INSERT
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING record_id, bounding_box").format(
@@ -53,9 +53,9 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
         queued_image = self._snapshot_queued_image(getattr(obj, "last_image", None))
-        self.queue_in.put((query_type, insert_query, data, preview_path, frame_path, queued_image))
+        return (query_type, insert_query, data, preview_path, frame_path, queued_image)
 
-    def _update_impl(self, obj):
+    def _prepare_update(self, obj):
         fields, data, preview_path, frame_path = self._prepare_for_updating(obj)
 
         query_type = QueryType.UPDATE
@@ -76,7 +76,7 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
             selected=sql.Composed(last_obj_query),
             fields=sql.SQL(",").join(map(sql.Identifier, fields)))
         queued_image = self._snapshot_queued_image(getattr(obj, "last_image", None))
-        self.queue_in.put((query_type, update_query, data, preview_path, frame_path, queued_image))
+        return (query_type, update_query, data, preview_path, frame_path, queued_image)
 
     def _process_queue_item(self, item):
         query_type, query_string, data, preview_path, frame_path, image = item
@@ -84,7 +84,7 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
         if query_string is None:
             return
 
-        record = self.db_controller.query_once(query_string, data)
+        record = self._checked_write(query_string, data)
 
         if not record:
             if query_type == QueryType.INSERT:
@@ -116,6 +116,7 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
             try:
                 self._save_image(preview_path, frame_path, image, box)
             except Exception as exc:
+                self._media_failed = True
                 self._record_failure(
                     'save object event images', exc, category='terminal_write'
                 )
@@ -135,9 +136,9 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
             threading_events.notify(EventType.HANDLER_UPDATE_OBJECT)
 
     def _save_image(self, preview_path, frame_path, image, box):
-        self._event_image_writer.save(
+        self._record_media_result(self._event_image_writer.save(
             preview_path, frame_path, image, box=box, draw_boxes=False
-        )
+        ))
 
     def _prepare_for_updating(self, obj):
         fields_for_updating = {'lost_bounding_box': obj.track.bounding_box,
@@ -236,13 +237,6 @@ class DatabaseAdapterObjects(DatabaseAdapterBase):
             else:
                 subdir = 'LostFrames'
         obj_type_path = os.path.join(images_dir, subdir)
-        # obj_event_path = os.path.join(current_day_path, obj_event_type)
-        os.makedirs(detections_dir, exist_ok=True)
-        os.makedirs(current_day_path, exist_ok=True)
-        os.makedirs(images_dir, exist_ok=True)
-        os.makedirs(obj_type_path, exist_ok=True)
-        # if not os.path.exists(obj_event_path):
-        #     os.mkdir(obj_event_path)
 
         if obj_event_type == 'detected':
             timestamp = obj.time_detected.strftime('%Y-%m-%d_%H-%M-%S.%f')

@@ -21,6 +21,7 @@ from .gstreamer_capture_common import (
     threading,
     time,
 )
+from .gstreamer_capture_recording import needs_recording_rebuild
 
 
 class GStreamerCaptureFramesMixin:
@@ -85,6 +86,21 @@ class GStreamerCaptureFramesMixin:
         Monitor pipeline state and reconnect if needed (similar to OpenCV reconnect logic).
         """
         while self.run_flag and not self.stop_event.is_set():
+            if (self.is_inited and self.pipeline is not None and not self._reconnecting
+                    and needs_recording_rebuild(self, live=self.source_type != CaptureDeviceType.VideoFile)):
+                # The existing reconnect lifecycle owns teardown, timeouts and init.
+                if self.source_type == CaptureDeviceType.VideoFile:
+                    # A splitmux failure can arrive while finalizing the last
+                    # fragment. Reopening from zero would repeat every event.
+                    resume = getattr(self, "_recording_next_file_ns", None)
+                    at_end = self.video_duration and resume and resume >= self.video_duration * 1e6 - 1
+                    if not self.loop_play and (self.finished or at_end):
+                        self.finished = True
+                        self.is_working = False
+                        return
+                    self._recording_resume_ns = None if at_end else resume
+                self.is_inited = False
+                self.is_working = False
             if not self.is_inited or self.pipeline is None:
                 # Check if reconnection is already in progress (for both IP cameras and video files)
                 if self._reconnecting:
@@ -580,17 +596,32 @@ class GStreamerCaptureFramesMixin:
 
     def _note_capture_down(self) -> None:
         """Record a single disconnect for one outage, not for every reconnect attempt."""
-        if getattr(self, "_capture_down_since", None) is not None:
-            return
-        self._capture_down_since = time.time()
-        try:
-            self._record_disconnect(datetime.datetime.now())
-        except Exception:
-            pass
+        with self.conn_mutex:
+            self._down_generation = self._pipeline_generation
+            if getattr(self, "_capture_down_since", None) is not None:
+                return
+            self._capture_down_since = time.time()
+        self._record_disconnect(datetime.datetime.now())
 
-    def _note_capture_up(self) -> None:
-        self._capture_down_since = None
-        self._pipeline_null_abandoned = False
+    def _note_capture_up(self) -> bool:
+        """Only a sample from the replacement pipeline ends an IP outage."""
+        with self.conn_mutex:
+            recovering = getattr(self, "_capture_down_since", None) is not None
+            if recovering and getattr(self, "_down_generation", None) == self._pipeline_generation:
+                return False
+            if getattr(self, "_pending_rtsp_codec", None) is not None:
+                self._rtsp_codec_hint = self._pending_rtsp_codec
+                self._pending_rtsp_codec = None
+            self._capture_down_since = None
+            self._pipeline_null_abandoned = False
+            self.is_working = True
+            if recovering and self.source_type == CaptureDeviceType.IpCamera:
+                # Negotiation without a sample must not suppress a retry.
+                self._noframes_restart_last_ts = time.time()
+                self._noframes_restart_consecutive = 0
+        if recovering and self.source_type == CaptureDeviceType.IpCamera:
+            self._record_reconnect(datetime.datetime.now())
+        return True
 
     def _begin_reconnect_release(self, release_budget: float) -> None:
         """Start at most one background release(); a live one is not replaced."""
@@ -750,6 +781,9 @@ class GStreamerCaptureFramesMixin:
                 buffer = sample.get_buffer()
                 # For video files, we need frame metadata; for live sources, it's optional
                 if self.source_type == CaptureDeviceType.VideoFile:
+                    if self._recording_queue_elem is not None or getattr(self, "_recording_skip_before", None):
+                        if not self._file_sample_after_restart(sample, buffer):
+                            return Gst.FlowReturn.OK
                     current_video_frame, current_video_position = self._process_gstreamer_frame_metadata(buffer,
                                                                                                          frame_data)
                 else:
@@ -781,6 +815,15 @@ class GStreamerCaptureFramesMixin:
                     self._callback_last_log = now
 
                 # Create CaptureImage objects
+                # RTSP init sets is_working optimistically during negotiation.
+                # Confirm recovery before stamping the new frame generation,
+                # even if the ordinary first-frame branch below is skipped.
+                if self.source_type == CaptureDeviceType.IpCamera and self._capture_down_since is not None:
+                    if appsink is not self.appsink or self._appsink_generation != self._pipeline_generation:
+                        return Gst.FlowReturn.OK
+                    if not self._note_capture_up():
+                        return Gst.FlowReturn.OK
+
                 # Optimized: Increment frame_id_counter early to avoid race conditions
                 frame_id = self.frame_id_counter
                 self.frame_id_counter += 1
@@ -926,6 +969,22 @@ class GStreamerCaptureFramesMixin:
         except Exception as e:
             self.logger.error(f"Error processing frame: {e}")
             return Gst.FlowReturn.ERROR
+
+    def _file_sample_after_restart(self, sample, buffer) -> bool:
+        """Track media time, accounting for an MP4's nonzero first PTS."""
+        if buffer is None or buffer.pts == Gst.CLOCK_TIME_NONE:
+            return True
+        position = sample.get_segment().to_stream_time(Gst.Format.TIME, buffer.pts)
+        if position == Gst.CLOCK_TIME_NONE:
+            return True
+        before = getattr(self, "_recording_skip_before", None)
+        if before is not None:
+            if position + 1 < before:
+                return False
+            self._recording_skip_before = None
+        duration = buffer.duration
+        self._recording_next_file_ns = position + (duration if 0 < duration < Gst.CLOCK_TIME_NONE else 1)
+        return True
 
     def _process_gstreamer_frame_metadata(self, buffer, frame_data: np.ndarray) -> tuple[int | None, float | None]:
         """Process frame metadata for GStreamer (video position, frame number).
@@ -1129,16 +1188,10 @@ class GStreamerCaptureFramesMixin:
 
                         # CRITICAL: Always check init_ok and log failure if needed, then continue loop
                         if init_ok:
-                            timestamp = datetime.datetime.now()
-                            self.logger.info(f"Reconnected to source: {self.source_names}")
-                            # capture_down clears on the first real sample, not on init().
-                            self._record_reconnect(timestamp)
-                            try:
+                            self.logger.info("Capture reinitialized for %s", self.source_names)
+                            if self.source_type != CaptureDeviceType.IpCamera:
+                                self._record_reconnect(datetime.datetime.now())
                                 self._noframes_restart_last_ts = time.time()
-                            except Exception:
-                                pass
-                            for sub in self.subscribers:
-                                sub.update()
                             break
                         else:
                             # Log failure and continue to next attempt - THIS MUST BE REACHED
@@ -1191,11 +1244,8 @@ class GStreamerCaptureFramesMixin:
                     max_removals = max(1, buffer_size // 2)  # Remove up to 50% of buffer
                     while frames_removed < max_removals:
                         try:
-                            old_frame = self.frame_buffer.get_nowait()
-                            # Explicitly free memory from old frame
-                            if old_frame is not None:
-                                old_frame.image = None
-                            old_frame = None
+                            # Subscribers may still hold this frame.
+                            self.frame_buffer.get_nowait()
                             frames_removed += 1
                         except Empty:
                             break
@@ -1208,14 +1258,8 @@ class GStreamerCaptureFramesMixin:
                         self.logger.debug(
                             f"Frame buffer still full after clearing {frames_removed} frames, dropping frame for source {capture_image.source_id}")
             else:
-                # For single stream, store as last_frame
-                # Free memory from old last_frame AFTER storing new one
-                # Since get_frames_impl now creates copies, it's safe to free old frame
-                old_last_frame = self.last_frame
+                # Replace only our reference, never mutate a subscriber's frame.
                 self.last_frame = capture_image
-                # Free old frame memory (safe now because get_frames_impl creates copies)
-                if old_last_frame is not None:
-                    old_last_frame.image = None
             # frame_id_counter is incremented once in _on_new_sample, where the
             # frame_id for this frame is allocated. The second increment here
             # made frame_ids skip values (0,2,4...) and distorted per-frame
@@ -1254,7 +1298,7 @@ class GStreamerCaptureFramesMixin:
                         break
         else:
             # For single stream, create a copy of last_frame (like OpenCV does)
-            # This prevents race condition when old frame memory is freed in _store_frame
+            # Keep downstream image edits independent from the latest capture.
             last_frame_ref = None
             image_ref = None
             frame_id = None

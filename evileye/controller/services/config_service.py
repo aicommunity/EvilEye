@@ -305,6 +305,8 @@ class ConfigurationService:
                 if image_dir_path.is_absolute()
                 else str(image_dir_path.resolve())
             )
+            mount = (params.get("storage_monitor") or {}).get("required_mount")
+            archive = (record_cfg.get("out_dir") if allow_custom_out_dir else None) or default_out_dir
 
             srcs = pipeline_params.get("sources", []) or []
             enabled_list = record_cfg.get("enabled_sources")
@@ -318,6 +320,9 @@ class ConfigurationService:
                         merged["out_dir"] = default_out_dir
                 else:
                     merged["out_dir"] = default_out_dir
+
+                if mount and Path(merged["out_dir"]).resolve() == Path(archive).resolve():
+                    merged["required_mount"] = mount
 
                 try:
                     sid = (source.get("source_ids") or [idx])[0]
@@ -384,7 +389,11 @@ class ConfigurationService:
                         bool(merged.get("continuous_recording_enabled"))
                         or bool(merged.get("event_recording_enabled"))
                     )
-                    if needs_out_dir:
+                    # GStreamer checks its own mount and retries after a filesystem
+                    # outage. Preserve the requested branch even if mkdir would fail.
+                    managed_by_gst = (source.get("type") == "VideoCaptureGStreamer"
+                                      and merged.get("continuous_recording_enabled"))
+                    if needs_out_dir and not managed_by_gst:
                         from evileye.video_recorder.recording_params import RecordingParams
 
                         rp = RecordingParams.from_config({"record": merged})

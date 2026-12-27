@@ -3,51 +3,17 @@
 Скрипт для запуска unit тестов.
 """
 
-import sys
-import subprocess
-from pathlib import Path
 import argparse
+import sys
+
+if __package__:
+    from .run_all_tests import run_tests
+else:
+    from run_all_tests import run_tests
 
 def run_unit_tests(category=None, verbose=False, parallel=False):
-    """Запускает unit тесты."""
-    tests_dir = Path(__file__).parent
-    unit_dir = tests_dir / 'unit'
-    
-    if not unit_dir.exists():
-        print(f"Unit tests directory not found: {unit_dir}")
-        return 1
-    
-    # Определяем путь для pytest
-    if category:
-        test_path = unit_dir / category
-        if not test_path.exists():
-            print(f"Category not found: {test_path}")
-            return 1
-    else:
-        test_path = unit_dir
-    
-    # Собираем команду pytest
-    cmd = ['python3', '-m', 'pytest']
-    
-    if verbose:
-        cmd.append('-v')
-    else:
-        cmd.append('-q')
-    
-    if parallel:
-        try:
-            import pytest_xdist
-            cmd.extend(['-n', 'auto'])
-        except ImportError:
-            print("pytest-xdist not installed, running sequentially")
-    
-    cmd.append(str(test_path))
-    
-    print(f"Running unit tests: {' '.join(cmd)}")
-    print("=" * 80)
-    
-    result = subprocess.run(cmd, cwd=tests_dir.parent)
-    return result.returncode
+    return run_tests('unit', category, verbose, parallel=parallel)
+
 
 def main():
     """Главная функция."""

@@ -1,4 +1,4 @@
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import QueryType, EventType
 import os
 import cv2
@@ -8,7 +8,9 @@ from psycopg2 import sql
 from .event_image_writer import EventImageWriter
 
 
-class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
+class DatabaseAdapterFieldOfViewEvents(PreparedDatabaseAdapter):
+    image_fields = {'insert': 'img_detected', 'update': 'img_lost'}
+
     def __init__(self, db_controller):
         super().__init__(db_controller)
         self.image_dir = self.db_params['image_dir']
@@ -27,7 +29,7 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
         super().set_params_impl()
         self.event_name = self.params.get('event_name', 'ScheduleAlarmEvent')
 
-    def _insert_impl(self, event):
+    def _prepare_insert(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_saving(event)
         query_type = QueryType.INSERT
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
@@ -35,14 +37,9 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
             sql.SQL(",").join(map(sql.Identifier, fields)),
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
-        self.queue_in.put(
-            (query_type, insert_query, data, preview_path, frame_path, event.img_detected)
-        )
-        # Drop the event-owned frame copy after queueing; the queue holds the
-        # reference for IO (same policy as the zone adapter).
-        event.img_detected = None
+        return (query_type, insert_query, data, preview_path, frame_path, event.img_detected)
 
-    def _update_impl(self, event):
+    def _prepare_update(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_updating(event)
 
         query_type = QueryType.UPDATE
@@ -54,10 +51,7 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
                 sql.Composed([sql.Identifier(field), sql.SQL(" = "), sql.Placeholder()]) for field in fields),
             selected=sql.Placeholder(),
             fields=sql.SQL(",").join(map(sql.Identifier, fields)))
-        self.queue_in.put(
-            (query_type, update_query, data, preview_path, frame_path, event.img_lost)
-        )
-        event.img_lost = None
+        return (query_type, update_query, data, preview_path, frame_path, event.img_lost)
 
     def _process_queue_item(self, item):
         query_type, query_string, data, preview_path, frame_path, image = item
@@ -65,13 +59,14 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
         if query_string is None:
             return
 
-        self.db_controller.query_once(query_string, data)
+        self._checked_write(query_string, data)
 
         # TD-PS-D8: persist the event frame/preview when the event carried one.
         if image is not None and getattr(image, "image", None) is not None:
             try:
                 self._save_image(preview_path, frame_path, image, None)
             except Exception as exc:
+                self._media_failed = True
                 self._record_failure(
                     'save schedule alarm images', exc, category='terminal_write'
                 )
@@ -82,7 +77,7 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
             threading_events.notify(EventType.UPDATE_EVENT)
 
     def _save_image(self, preview_path, frame_path, image, box):
-        self._event_image_writer.save(preview_path, frame_path, image, box=box)
+        self._record_media_result(self._event_image_writer.save(preview_path, frame_path, image, box=box))
 
     def _prepare_for_updating(self, event):
         fields_for_updating = {'time_lost': event.time_lost,
@@ -152,14 +147,6 @@ class DatabaseAdapterFieldOfViewEvents(DatabaseAdapterBase):
                 subdir = 'LostFrames'
         obj_type_path = os.path.join(images_dir, subdir)
 
-        if not os.path.exists(events_dir):
-            os.makedirs(events_dir, exist_ok=True)
-        if not os.path.exists(current_day_path):
-            os.makedirs(current_day_path, exist_ok=True)
-        if not os.path.exists(images_dir):
-            os.makedirs(images_dir, exist_ok=True)
-        if not os.path.exists(obj_type_path):
-            os.makedirs(obj_type_path, exist_ok=True)
 
         if obj_event_type == 'detected':
             timestamp = time_stamp.strftime('%Y-%m-%d_%H-%M-%S.%f')

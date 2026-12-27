@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from evileye.api.security import hash_password
+from evileye.core.filelock import with_file_lock
 from evileye.core.logger import get_module_logger
 from evileye.core.paths import creds_path
 
@@ -26,9 +27,7 @@ def user_must_change_password(user_record: dict[str, Any] | None) -> bool:
         return bool(user_record.get("must_change_password"))
     # Legacy / manually edited users without the flag are not forced.
     plain = user_record.get("password")
-    if isinstance(plain, str) and plain in INSECURE_PLAINTEXT_PASSWORDS:
-        return True
-    return False
+    return isinstance(plain, str) and plain in INSECURE_PLAINTEXT_PASSWORDS
 
 
 BOOTSTRAP_PASSWORD_FILE_NAME = "web_admin_bootstrap_password.txt"
@@ -59,19 +58,26 @@ def _write_bootstrap_password_note(note: Path, password: str) -> None:
     payload = (
         f"EvilEye bootstrap admin password\nUsername: {DEFAULT_ADMIN_USER}\n"
         f"Password: {password}\n\nDelete this file or change the password immediately.\n"
-    ).encode("utf-8")
-    fd = os.open(note, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    ).encode()
+    fd = os.open(note, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError:
+        note.unlink(missing_ok=True)
+        raise
 
 
 def resolve_must_change_password(username: str) -> bool:
     """Resolve the must-change-password flag from live user stores (not the session)."""
     if not username:
         return False
-    from evileye.api.core.credentials_users import get_credentials_user, list_credentials_users
+    from evileye.api.core.credentials_users import (
+        get_credentials_user,
+        list_credentials_users,
+    )
     from evileye.api.core.user_store import get_user_store
 
     cred = get_credentials_user(username)
@@ -87,13 +93,15 @@ def resolve_must_change_password(username: str) -> bool:
 
 
 def _load_json(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    except FileNotFoundError:
         return {}
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("web_auth", {}), dict):
+        raise TypeError(f"Invalid Web authentication configuration in {path}")
+    if not isinstance(payload.get("web_auth", {}).get("users", []), list):
+        raise TypeError(f"Expected a list in web_auth.users in {path}")
+    return payload
 
 
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
@@ -152,15 +160,18 @@ def ensure_secure_web_auth_secrets(path: Path | None = None) -> bool:
 def ensure_default_admin_credentials(path: Path | None = None) -> bool:
     """Create default admin user in credentials.json if web_auth.users is empty."""
     creds_file = path or creds_path()
+    if _load_json(creds_file).get("web_auth", {}).get("users"):
+        ensure_secure_web_auth_secrets(creds_file)
+        return False
+    # Competing API processes must never create two different initial passwords.
+    with with_file_lock(creds_file):
+        return _bootstrap_if_empty(creds_file)
+
+
+def _bootstrap_if_empty(creds_file: Path) -> bool:
     creds = _load_json(creds_file)
     web_auth = _ensure_web_auth_section(creds)
-
-    ensure_secure_web_auth_secrets(creds_file)
-    creds = _load_json(creds_file)
-    web_auth = _ensure_web_auth_section(creds)
-
-    users = web_auth.get("users")
-    if isinstance(users, list) and users:
+    if web_auth.get("users"):
         return False
 
     env_provided_password = (os.getenv("EVILEYE_BOOTSTRAP_ADMIN_PASSWORD") or "").strip()
@@ -169,7 +180,8 @@ def ensure_default_admin_credentials(path: Path | None = None) -> bool:
     password_hash = hash_password(bootstrap_password)
     web_auth["enabled"] = True
     if not str(web_auth.get("session_secret") or "").strip() or str(web_auth.get("session_secret")) in INSECURE_SESSION_SECRETS:
-        web_auth["session_secret"] = os.getenv("EVILEYE_SESSION_SECRET") or secrets.token_urlsafe(32)
+        env_secret = (os.getenv("EVILEYE_SESSION_SECRET") or "").strip()
+        web_auth["session_secret"] = env_secret if env_secret not in INSECURE_SESSION_SECRETS else secrets.token_urlsafe(32)
     if not str(web_auth.get("internal_token") or "").strip():
         web_auth["internal_token"] = os.getenv("EVILEYE_INTERNAL_TOKEN") or secrets.token_urlsafe(32)
     web_auth["users"] = [
@@ -181,7 +193,20 @@ def ensure_default_admin_credentials(path: Path | None = None) -> bool:
             "must_change_password": True,
         }
     ]
-    _atomic_write(creds_file, creds)
+    if not env_provided_password:
+        note = bootstrap_password_file_path(creds_file)
+        try:
+            _write_bootstrap_password_note(note, bootstrap_password)
+        except OSError as exc:
+            raise RuntimeError(
+                f"Web admin was not created. Check access to {note} and retry first startup."
+            ) from exc
+    try:
+        _atomic_write(creds_file, creds)
+    except Exception:
+        if not env_provided_password:
+            clear_bootstrap_password_file(creds_file)
+        raise
     # Never log the password itself: log files are copied into incident reports
     # and kept forever. A random password is stored once in a 0600 note next to
     # the credentials file and removed after the first password change; a
@@ -194,16 +219,6 @@ def ensure_default_admin_credentials(path: Path | None = None) -> bool:
             creds_file,
         )
     else:
-        try:
-            _write_bootstrap_password_note(bootstrap_password_file_path(creds_file), bootstrap_password)
-        except OSError:
-            logger.error(
-                "Created default web admin user %r in %s but failed to write the "
-                "one-time password note; use EVILEYE_BOOTSTRAP_ADMIN_PASSWORD to reset.",
-                DEFAULT_ADMIN_USER,
-                creds_file,
-            )
-            return True
         logger.warning(
             "Created default web admin credentials in %s (username=%s). The one-time "
             "password is stored in %s (0600) and is NOT logged. Change the password "

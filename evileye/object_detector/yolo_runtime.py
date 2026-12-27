@@ -102,6 +102,14 @@ class YoloRuntime(UltralyticsRuntime):
     def __init__(self, logger: logging.Logger | None = None) -> None:
         super().__init__(self._load_yolo, "YOLO", logger)
 
+    def warmup(self) -> None:
+        """Initialize the predictor in its own worker, before source queues open."""
+        import numpy as np
+
+        size = int(self.inf_params.get("imgsz", 640))
+        self.predict_raw([np.zeros((size, size, 3), dtype=np.uint8)],
+                         classes=self.classes or None, save=False, show=False)
+
     @staticmethod
     def _load_yolo(model_path: str):
         return YOLO(model_path)

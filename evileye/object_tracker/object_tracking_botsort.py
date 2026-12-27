@@ -35,6 +35,12 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
         self.fps = 5
         self._plugin_state = None
 
+    @staticmethod
+    def process_frame_metadata_only(config):
+        """Only detection-based tracking can run without frame pixels."""
+        cfg = config.get("botsort_cfg") or {}
+        return cfg.get("gmc_method") == "none" and cfg.get("with_reid", False) is False
+
     def create_state(self, config, context=None):
         """Create source-local trackers inside the selected runtime worker."""
         from .botsort_config import botsort_cfg_from_dict
@@ -51,13 +57,13 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
             "connection_generations": {},
         }
         self._plugin_state = state
+        if context is not None and state["config"].get("warmup_on_start", True) and cfg.with_reid:
+            for encoder in self._ensure_plugin_encoders(state):
+                encoder.warmup()
         return state
 
-    def _plugin_tracker_for_source(self, state, source_id):
-        tracker = state["trackers"].get(source_id)
-        if tracker is not None:
-            return tracker
-
+    @staticmethod
+    def _ensure_plugin_encoders(state):
         encoders = state["encoders"]
         if state["cfg"].with_reid and encoders is None:
             import os
@@ -76,7 +82,14 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
                     f"'{model_path}': {exc}"
                 ) from exc
             state["encoders"] = encoders
+        return encoders
 
+    def _plugin_tracker_for_source(self, state, source_id):
+        tracker = state["trackers"].get(source_id)
+        if tracker is not None:
+            return tracker
+
+        encoders = self._ensure_plugin_encoders(state)
         tracker = BOTSORT(state["cfg"], encoders, frame_rate=state["fps"])
         state["trackers"][source_id] = tracker
         return tracker
@@ -157,12 +170,16 @@ class ObjectTrackingBotsort(ObjectTrackingBase):
                 tracks_info.time_stamp = datetime.datetime.now()
         else:
             tracker = self._plugin_tracker_for_source(state, source_id)
-            image = self._plugin_image(frame, state)
+            shape = getattr(frame, "_process_image_shape", None)
+            if shape is not None and not self.process_frame_metadata_only(state["config"]):
+                raise ValueError("BoT-SORT requires frame pixels for this configuration")
+            image = self._plugin_image(frame, state) if shape is None else None
             tracks_info = run_tracker_update(
                 tracker,
                 detection_result,
                 image,
                 time_stamp=getattr(frame, "time_stamp", None),
+                image_shape=shape,
             )
         return tracks_info, frame
 

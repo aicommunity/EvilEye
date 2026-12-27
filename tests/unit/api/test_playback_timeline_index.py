@@ -11,8 +11,53 @@ from evileye.api.core import playback_timeline_index as idx
 from evileye.api.core.singleflight import SingleFlight
 
 
+def test_rotated_segment_disappears_even_from_stale_index(tmp_path, monkeypatch):
+    date = "2026-09-20"
+    folder = tmp_path / "Streams" / date / "Cam1"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr("evileye.api.core.playback_service.data_dir", lambda: tmp_path)
+    old = folder / "old.mp4"
+    young = folder / "young.mp4"
+    old.touch()
+    young.touch()
+    idx.upsert_segment_index_camera(date, "Cam1", [{"path": str(old)}, {"path": str(young)}])
+    old.unlink()
+    assert idx.read_segment_index_stale(date)["Cam1"] == [{"path": str(young)}]
+    idx.upsert_segment_index_camera(date, "Cam2", [])
+    assert idx.read_segment_index_if_fresh(date)["Cam1"] == [{"path": str(young)}]
+
+
 def test_today_rebuild_sec_is_five_minutes():
     assert idx.TODAY_REBUILD_SEC == 300.0
+
+
+def test_scheduled_warm_detects_rotation_just_before_today_cache_expires(tmp_path, monkeypatch):
+    from evileye.api.core import playback_index_warmer as warmer
+    from evileye.api.core import playback_service as svc
+
+    day = "2026-12-27"
+    camera_dir = tmp_path / "Streams" / day / "Cam1"
+    camera_dir.mkdir(parents=True)
+    monkeypatch.setattr(svc, "data_dir", lambda: tmp_path)
+    monkeypatch.setattr(idx, "_is_today", lambda date: date == day)
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(idx.time, "time", lambda: now[0])
+
+    first = camera_dir / "first.mp4"
+    first.touch()
+    rows = [{"path": str(first), "playable": False}]
+    idx.upsert_segment_index_camera(day, "Cam1", rows)
+    assert not warmer._needs_segment_rebuild(day)
+    second = camera_dir / "second.mp4"
+    second.touch()
+    now[0] += idx.TODAY_REBUILD_SEC - 0.2
+    # Foreground reads keep the soft TTL while the scheduled pass catches up.
+    assert idx.read_segment_index_if_fresh(day) == {"Cam1": rows}
+    updated = [{"path": str(first), "playable": True}, {"path": str(second), "playable": False}]
+    monkeypatch.setattr(svc, "load_segments_uncached", lambda camera, *, date: updated)
+    assert warmer.warm_segment_index_for_date(day, cameras=["Cam1"]) == "built"
+    assert idx.read_segment_index_if_fresh(day) == {"Cam1": updated}
+    assert warmer.warm_segment_index_for_date(day, cameras=["Cam1"]) == "skip"
 
 
 def test_filter_segments_window():
@@ -57,7 +102,7 @@ def test_segment_index_roundtrip(tmp_path, monkeypatch):
     date = "2026-08-17"
     streams = tmp_path / "Streams" / date / "Cam1"
     streams.mkdir(parents=True)
-    # empty day — index should still write
+    (streams / "Cam1_x.mp4").touch()
     monkeypatch.setattr(
         "evileye.api.core.playback_service.data_dir",
         lambda: tmp_path,

@@ -106,7 +106,7 @@ evileye server --host 0.0.0.0 --port 8181 --no-reload \
 ### Чеклист A
 
 1. `GET /ready` на том же схеме/порту, что и UI.
-2. Логин admin (пароль bootstrap — в логе первого старта).
+2. Войдите как `admin` с паролем из `web_admin_bootstrap_password.txt` в каталоге сайта.
 3. Live / Playback открываются с того же origin.
 4. Прямой заход по IP:порт — ожидаемый способ доступа.
 

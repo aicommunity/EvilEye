@@ -81,22 +81,21 @@ jobs:
       - name: Install CPU PyTorch and EvilEye
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]" pytest-xdist pytest-cov
+          python -m pip install -e ".[dev]"
       - name: Run unit tests (coverage on 3.12 only)
         if: matrix.python-version == '3.12'
-        run: pytest tests/unit -p no:cacheprovider -n auto -q --cov=evileye --cov-report=term --cov-fail-under=25
+        run: python -m pytest tests/unit -p no:cacheprovider -n auto -q --cov=evileye --cov-report=term --cov-fail-under=25
       - name: Run unit tests
         if: matrix.python-version != '3.12'
-        run: pytest tests/unit -p no:cacheprovider -n auto -q
+        run: make test
       - name: No leftover worker processes
         if: always()
         run: bash scripts/check_no_leftover_workers.sh
 
   integration:
-    name: Integration tests (postgres)
+    name: Required PostgreSQL replay smoke
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true  # TD-AUD-008: non-required until green consistently
     services:
       postgres:
         image: postgres:16
@@ -111,7 +110,8 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      EVILEYE_TEST_PG_HOST: localhost
+      EVILEYE_TEST_PG_HOST: 127.0.0.1
+      EVILEYE_TEST_PG_USER: postgres
       EVILEYE_TEST_PG_PORT: '5432'
       EVILEYE_TEST_PG_PASSWORD: postgres
       EVILEYE_TEST_PG_DB: evil_eye_db
@@ -132,9 +132,26 @@ jobs:
       - name: Install CPU PyTorch and EvilEye
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]" pytest-xdist
-      - name: Run integration tests
-        run: pytest tests/integration -p no:cacheprovider -n auto -q
+          python -m pip install -e ".[dev]"
+      - name: Verify replay across real transactions in a dedicated database
+        env:
+          EVILEYE_TEST_PG_DB: evileye_ci_smoke
+          EVILEYE_REQUIRE_PG_SMOKE: '1'
+        run: |
+          python - <<'PY'
+          import os
+          import psycopg2
+          pg = psycopg2.connect(host="127.0.0.1", dbname="postgres", user="postgres",
+                                password=os.environ["EVILEYE_TEST_PG_PASSWORD"])
+          pg.autocommit = True
+          with pg.cursor() as cursor:
+              cursor.execute("CREATE DATABASE evileye_ci_smoke")
+          pg.close()
+          PY
+          make test-pg-smoke
+      - name: Run remaining integration tests (advisory)
+        continue-on-error: true
+        run: python -m pytest tests/integration --ignore=tests/integration/database_controller/test_pg_replay_receipts.py -p no:cacheprovider -n auto -q
       - name: No leftover worker processes
         if: always()
         run: bash scripts/check_no_leftover_workers.sh
@@ -166,8 +183,12 @@ jobs:
           fi
 
   plugin-package-smoke:
-    name: External plugin package smoke
-    runs-on: ubuntu-latest
+    name: Developer setup and external plugin (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -177,6 +198,7 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - name: System libraries for Qt and OpenCV
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -184,7 +206,13 @@ jobs:
       - name: Install CPU PyTorch and EvilEye
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -e .
+          python -m pip install -e ".[dev]"
+      - name: Verify the local developer commands
+        run: |
+          evileye --help
+          evileye web check --help
+          python tests/run_all_tests.py --type unit --category scripts
+          python -m pytest -q tests/integration/capture/test_developer_video_smoke.py tests/unit/events_detectors/test_zone_state_machine.py
       - name: Install the example plugin package (editable)
         run: pip install -e examples/plugin_package
       # smoke_pipeline.py exercises both thread and process execution modes.
@@ -192,5 +220,5 @@ jobs:
         working-directory: examples/plugin_package
         run: python smoke_pipeline.py
       - name: No leftover worker processes
-        if: always()
+        if: always() && runner.os == 'Linux'
         run: bash scripts/check_no_leftover_workers.sh

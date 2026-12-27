@@ -1,6 +1,6 @@
 import time
 
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import QueryType, EventType
 from ..utils.utils import ObjectResultEncoder
 import os
@@ -12,8 +12,10 @@ from psycopg2 import sql
 from .event_image_writer import EventImageWriter
 
 
-class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
+class DatabaseAdapterZoneEvents(PreparedDatabaseAdapter):
     _image_none_warn_ts = 0.0
+
+    image_fields = {'insert': 'img_entered', 'update': 'img_left'}
 
     def __init__(self, db_controller):
         super().__init__(db_controller)
@@ -33,7 +35,7 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
         super().set_params_impl()
         self.event_name = self.params['event_name']
 
-    def _insert_impl(self, event):
+    def _prepare_insert(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_saving(event)
         query_type = QueryType.INSERT
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING box_entered, zone_coords").format(
@@ -41,11 +43,9 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
             sql.SQL(",").join(map(sql.Identifier, fields)),
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
-        self.queue_in.put((query_type, insert_query, data, preview_path, frame_path, event.img_entered))
-        # Drop event-owned frame copy after queueing (I7); queue holds the ref for IO.
-        event.img_entered = None
+        return (query_type, insert_query, data, preview_path, frame_path, event.img_entered)
 
-    def _update_impl(self, event):
+    def _prepare_update(self, event):
         fields, data, preview_path, frame_path = self._prepare_for_updating(event)
 
         query_type = QueryType.UPDATE
@@ -79,13 +79,12 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
             ),
             selected=where_query
         )
-        self.queue_in.put((query_type, update_query, data, preview_path, frame_path, event.img_left))
-        event.img_left = None
+        return (query_type, update_query, data, preview_path, frame_path, event.img_left)
 
     def _process_queue_item(self, item):
         query_type, query_string, data, preview_path, frame_path, image = item
 
-        record = self.db_controller.query_once(query_string, data)
+        record = self._checked_write(query_string, data)
 
         if query_type == QueryType.UPDATE and not record:
             self.logger.info('ZoneEvents UPDATE matched no active event')
@@ -122,6 +121,7 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
             try:
                 self._save_image(preview_path, frame_path, image, box, zone_coords)
             except Exception as exc:
+                self._media_failed = True
                 self._record_failure(
                     'save zone event images', exc, category='terminal_write'
                 )
@@ -132,9 +132,9 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
             threading_events.notify(EventType.UPDATE_EVENT)
 
     def _save_image(self, preview_path, frame_path, image, box, zone_coords):
-        self._event_image_writer.save(
+        self._record_media_result(self._event_image_writer.save(
             preview_path, frame_path, image, box=box, zone_coords=zone_coords
-        )
+        ))
 
     def _prepare_for_updating(self, event):
         fields_for_updating = {'time_left': event.time_left,
@@ -220,14 +220,6 @@ class DatabaseAdapterZoneEvents(DatabaseAdapterBase):
                 subdir = 'LostFrames'
         obj_type_path = os.path.join(images_dir, subdir)
 
-        if not os.path.exists(events_dir):
-            os.makedirs(events_dir, exist_ok=True)
-        if not os.path.exists(current_day_path):
-            os.makedirs(current_day_path, exist_ok=True)
-        if not os.path.exists(images_dir):
-            os.makedirs(images_dir, exist_ok=True)
-        if not os.path.exists(obj_type_path):
-            os.makedirs(obj_type_path, exist_ok=True)
 
         zone_id = event.zone.get_zone_id()
         obj_id = event.object_id

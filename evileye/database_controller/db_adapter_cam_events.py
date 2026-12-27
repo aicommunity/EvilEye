@@ -1,4 +1,4 @@
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import EventType, QueryType
 from ..utils.utils import ObjectResultEncoder
 from ..utils import threading_events
@@ -6,7 +6,7 @@ from ..utils import utils
 from psycopg2 import sql
 
 
-class DatabaseAdapterCamEvents(DatabaseAdapterBase):
+class DatabaseAdapterCamEvents(PreparedDatabaseAdapter):
     def __init__(self, db_controller):
         super().__init__(db_controller)
 
@@ -14,16 +14,16 @@ class DatabaseAdapterCamEvents(DatabaseAdapterBase):
         super().set_params_impl()
         self.event_name = self.params['event_name']
 
-    def _insert_impl(self, obj):
+    def _prepare_insert(self, obj):
         fields, data = self._prepare_for_saving(obj)
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
             sql.Identifier(self.table_name),
             sql.SQL(",").join(map(sql.Identifier, fields)),
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
-        self.queue_in.put((insert_query, data))
+        return (insert_query, data)
 
-    def _update_impl(self, obj):
+    def _prepare_update(self, obj):
         pass
 
     def _process_queue_item(self, item):
@@ -32,7 +32,7 @@ class DatabaseAdapterCamEvents(DatabaseAdapterBase):
         if query_string is None:
             return
 
-        self.db_controller.query_once(query_string, data)
+        self._checked_write(query_string, data)
         threading_events.notify(EventType.NEW_EVENT)
 
     def _prepare_for_saving(self, event) -> tuple[list, list]:

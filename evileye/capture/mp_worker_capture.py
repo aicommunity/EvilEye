@@ -14,6 +14,7 @@ from queue import Empty
 
 from ..core.mp_worker import MpWorker
 from ..core.processor_base import EXEC_MODE_THREAD
+from ..core.frame_memory import FrameCapacityError
 from ..core.frame_transport import SharedFrameTransport
 
 # Exit code listed in capture MpControl no_restart_exit_codes — stops restart storms.
@@ -39,6 +40,7 @@ class MpWorkerCapture(MpWorker):
         self._capture_params: dict = {}
         self._capture = None
         self._frame_transport = SharedFrameTransport()
+        self._next_shm_warning = 0.0
         self._last_full_ipc_ts = 0.0
 
     def set_params(self, params: dict) -> None:
@@ -212,12 +214,12 @@ class MpWorkerCapture(MpWorker):
             from .queue_policy import put_drop_oldest
 
             for frame in frames:
-                packed = self._pack_frame_for_ipc(frame)
-                handle = (
-                    packed.get("frame_handle")
-                    if isinstance(packed, dict)
-                    else None
-                )
+                try:
+                    packed = self._pack_frame_for_ipc(frame)
+                except FrameCapacityError as exc:
+                    self._warn_shm_pressure(exc)
+                    # Keep pumping ACKs and let the recorder run independently.
+                    break
                 ok = put_drop_oldest(
                     self.output_queue,
                     packed,
@@ -226,7 +228,8 @@ class MpWorkerCapture(MpWorker):
                 if not ok:
                     self._release_packed_frame(packed)
 
-            self._maybe_push_full_frame()
+            else:
+                self._maybe_push_full_frame()
 
         if natural_eof and not self._stop_event.is_set():
             # Keep the process alive until the parent has consumed every frame
@@ -257,6 +260,13 @@ class MpWorkerCapture(MpWorker):
             pass
         self.logger.info("Capture worker exiting")
 
+    def _warn_shm_pressure(self, exc: FrameCapacityError) -> None:
+        now = time.monotonic()
+        if now >= self._next_shm_warning:
+            self._next_shm_warning = now + 30.0
+            self.logger.warning("Capture dropped frame under SHM pressure: %s (%s)",
+                                exc, self._frame_transport.stats())
+
     def _maybe_push_full_frame(self) -> None:
         """Send throttled uncropped frame to parent for split-editor preview."""
         cap = self._capture
@@ -274,6 +284,9 @@ class MpWorkerCapture(MpWorker):
             handle = self._frame_transport.alloc_frame(
                 full, frame_id=0, timestamp=ts
             )
+        except FrameCapacityError as exc:
+            self._warn_shm_pressure(exc)
+            return
         except Exception:
             return
         packed = {
@@ -349,7 +362,3 @@ class MpWorkerCapture(MpWorker):
             except Exception:
                 pass
             self._capture = None
-        try:
-            self._frame_transport.release_all()
-        except Exception:
-            pass

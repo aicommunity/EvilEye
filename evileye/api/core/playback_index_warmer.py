@@ -162,7 +162,9 @@ def _needs_detection_rebuild(date_folder: str, *, run_id: int | None = None) -> 
 def _needs_segment_rebuild(date_folder: str) -> bool:
     from evileye.api.core.playback_timeline_index import read_segment_index_if_fresh
 
-    return read_segment_index_if_fresh(date_folder) is None
+    # The next scheduled pass can start just before the previous build's
+    # soft TTL expires. Only interactive readers should use that grace period.
+    return read_segment_index_if_fresh(date_folder, allow_today_grace=False) is None
 
 
 def _needs_event_rebuild(date_folder: str, cameras: list[str]) -> bool:

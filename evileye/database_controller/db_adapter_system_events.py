@@ -1,10 +1,10 @@
-from .db_adapter import DatabaseAdapterBase
+from .db_adapter import PreparedDatabaseAdapter
 from .constants import EventType
 from psycopg2 import sql
 from ..utils import threading_events
 
 
-class DatabaseAdapterSystemEvents(DatabaseAdapterBase):
+class DatabaseAdapterSystemEvents(PreparedDatabaseAdapter):
     def __init__(self, db_controller):
         super().__init__(db_controller)
 
@@ -12,16 +12,16 @@ class DatabaseAdapterSystemEvents(DatabaseAdapterBase):
         super().set_params_impl()
         self.event_name = 'SystemEvent'
 
-    def _insert_impl(self, event):
+    def _prepare_insert(self, event):
         fields, data = self._prepare_for_saving(event)
         insert_query = sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
             sql.Identifier(self.table_name),
             sql.SQL(",").join(map(sql.Identifier, fields)),
             sql.SQL(', ').join(sql.Placeholder() * len(fields))
         )
-        self.queue_in.put((insert_query, data))
+        return (insert_query, data)
 
-    def _update_impl(self, event):
+    def _prepare_update(self, event):
         # No updates for system events
         pass
 
@@ -31,7 +31,7 @@ class DatabaseAdapterSystemEvents(DatabaseAdapterBase):
         if query_string is None:
             return
 
-        self.db_controller.query_once(query_string, data)
+        self._checked_write(query_string, data)
         threading_events.notify(EventType.NEW_EVENT)
 
     def _prepare_for_saving(self, event) -> tuple[list, list]:

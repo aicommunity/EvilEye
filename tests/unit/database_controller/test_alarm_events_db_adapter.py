@@ -339,6 +339,36 @@ def test_alarm_database_adapter_shutdown_timeout_is_visible_and_restart_is_safe(
     assert adapter.get_runtime_stats()["worker_alive"] is False
 
 
+def test_large_queue_is_spooled_on_stop_instead_of_being_dropped(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    db = _FakeDatabase()
+    db.params = {"image_dir": str(tmp_path)}
+    db.block_query = True
+    adapter = DatabaseAdapterAlarmEvents(db)
+    adapter.set_params(table_name="alarm_events", queue_maxsize=64)
+    adapter.init()
+    adapter.stop_timeout_secs = 0.05
+    adapter.start()
+    for index in range(40):
+        adapter.insert(AlarmEvent("ppe_violation", alarm_id=f"queued-{index}"))
+    assert db.worker_entered.wait(timeout=1)
+
+    try:
+        adapter.stop()
+        assert adapter.get_runtime_stats()["shutdown_timeouts"] == 1
+        db.allow_query.set()
+        adapter.query_thread.join(timeout=2)
+    finally:
+        db.allow_query.set()
+        if adapter.query_thread is not None:
+            adapter.query_thread.join(timeout=2)
+
+    stats = adapter.get_runtime_stats()
+    assert stats["worker_alive"] is False
+    assert stats["queue_size"] == 0
+    assert stats["spooled_items"] >= 32
+
+
 def test_postgres_pool_uses_finite_connection_and_statement_timeouts(monkeypatch):
     import evileye.database_controller.database_controller_pg as pg_module
     from evileye.core.logger import get_module_logger

@@ -213,6 +213,33 @@ class DatabaseService:
             except Exception as e:
                 self.logger.error(f"Failed to stop adapter {name}: {e}")
 
+    def wait_for_adapter_workers(self, timeout: float = 30.0) -> bool:
+        """Wait until adapter threads leave, so the pool is not closed under them."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while time.monotonic() < deadline:
+            if not self._adapter_worker_alive():
+                return True
+            time.sleep(0.05)
+        alive = self._adapter_worker_alive()
+        if alive:
+            self.logger.error(
+                "Database adapter workers still alive after %.1fs; delaying disconnect failed",
+                timeout,
+            )
+        return not alive
+
+    def _adapter_worker_alive(self) -> bool:
+        seen: set[int] = set()
+        for adapter in self._adapters.values():
+            adapter_id = id(adapter)
+            if adapter_id in seen:
+                continue
+            seen.add(adapter_id)
+            thread = getattr(adapter, "query_thread", None)
+            if thread is not None and thread.is_alive():
+                return True
+        return False
+
     def is_connected(self) -> bool:
         """Проверить подключение к БД.
 

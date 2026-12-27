@@ -236,9 +236,9 @@ export function CameraTile({
       : camera.reconnecting
         ? t('live.camera.reconnecting')
         : mode === 'error'
-          ? t('live.camera.noSignal')
+          ? t('live.camera.previewRetry')
           : mode === 'stale'
-            ? t('live.camera.noPreview')
+            ? t('live.camera.waitingFrame')
             : t('live.camera.outOfView');
 
   if (gridMode) {
@@ -317,10 +317,11 @@ export function CameraTile({
       : camera.reconnecting
         ? t('live.camera.reconnecting')
         : mode === 'error'
-          ? t('live.camera.noSignal')
+          ? t('live.camera.previewRetry')
           : mode === 'stale'
-            ? t('live.camera.noPreview')
+            ? t('live.camera.waitingFrame')
             : camera.run_state;
+  const badgeState = mode === 'offline' ? 'stopped' : camera.run_state;
 
   return (
     <article
@@ -332,7 +333,7 @@ export function CameraTile({
     >
       <div className="camera-card-head">
         <span className="run-name">{camera.source_name}</span>
-        <Badge state={mode === 'live' ? camera.run_state : 'stopped'}>{statusBadge}</Badge>
+        <Badge state={badgeState}>{statusBadge}</Badge>
       </div>
       <p className="hint">
         {t('live.camera.runLabel', { id: camera.run_id, sid: camera.source_id ?? '—' })}

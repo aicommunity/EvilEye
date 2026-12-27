@@ -153,6 +153,9 @@ x64/
 
 # Local / runtime artifacts (do not commit)
 credentials.json
+credentials.json.lock
+web_admin_bootstrap_password.txt
+/local-site/
 web_users.json
 web_ip_bans.json
 .evileye_service.json

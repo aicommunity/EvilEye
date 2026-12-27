@@ -99,11 +99,20 @@ export XAUTHORITY=${XAUTHORITY}
 export DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}
 EOF
 
+WATCHDOG_PYTHON="${EVILEYE_WATCHDOG_PYTHON:-$(command -v python3)}"
 ENV_LINES="Environment=DEPLOY_DIR=${DEPLOY_DIR}
 Environment=MONITOR_DIR=${MONITOR_DIR}
 Environment=EVILEYE_SITE_DIR=${DEPLOY_DIR}
 Environment=CONFIG_NAME=${CONFIG_NAME}
-Environment=DISPLAY=${DISPLAY}"
+Environment=DISPLAY=${DISPLAY}
+Environment=EVILEYE_WATCHDOG_PYTHON=${WATCHDOG_PYTHON}
+Environment=PATH=$(dirname "$WATCHDOG_PYTHON"):$PATH"
+for key in EVILEYE_WATCHDOG_DATA_MIN_MIB EVILEYE_WATCHDOG_SHM_MIN_MIB RESTART_BACKOFF_BASE_SEC RESTART_BACKOFF_MAX_SEC BOOT_WAIT_SEC POST_BOOT_SETTLE_SEC; do
+    if [[ "${!key:-}" =~ ^[0-9]+$ ]]; then
+        ENV_LINES+="
+Environment=$key=${!key}"
+    fi
+done
 if [[ -n "$XAUTHORITY" ]]; then
     ENV_LINES+="
 Environment=XAUTHORITY=${XAUTHORITY}"
@@ -114,7 +123,7 @@ Environment=DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS}"
 cat >"$SYSTEMD_USER_DIR/evileye-watchdog.service" <<EOF
 [Unit]
 Description=EvilEye health watchdog
-After=network.target
+After=network.target evileye-event-health.service
 
 [Service]
 Type=oneshot
@@ -168,7 +177,7 @@ EOF
 cat >"$MONITOR_DIR/systemd/evileye-watchdog.service" <<EOF
 [Unit]
 Description=EvilEye health watchdog
-After=network.target
+After=network.target evileye-event-health.service
 
 [Service]
 Type=oneshot
@@ -180,7 +189,7 @@ EOF
 
 systemctl --user daemon-reload
 systemctl --user enable --now evileye-watchdog.timer
-systemctl --user enable --now evileye-morning-report.timer 2>/dev/null || true
+systemctl --user enable --now evileye-morning-report.timer
 systemctl --user status evileye-watchdog.timer --no-pager || true
 
 echo
@@ -192,3 +201,26 @@ echo "CONFIG_NAME=$CONFIG_NAME"
 echo "DISPLAY=$DISPLAY KillMode=process"
 echo "Manual run: systemctl --user start evileye-watchdog.service"
 echo "Logs: $MONITOR_DIR/watchdog.log"
+
+# Poll event liveness independently of the heavier five-minute host audit.
+cat >"$SYSTEMD_USER_DIR/evileye-event-health.service" <<EOF
+[Unit]
+Description=EvilEye event worker health
+[Service]
+Type=oneshot
+WorkingDirectory=$DEPLOY_DIR
+${ENV_LINES}
+ExecStart=/bin/bash $MONITOR_DIR/scripts/event_health.sh
+KillMode=process
+EOF
+cat >"$SYSTEMD_USER_DIR/evileye-event-health.timer" <<EOF
+[Unit]
+Description=Check EvilEye events every ten seconds
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=10
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now evileye-event-health.timer

@@ -162,7 +162,15 @@ async def put_section(name: str, section: str, payload: SectionUpdate) -> dict:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         key = section
-    if "." in key:
+    if key == "storage_monitor":
+        from evileye.core.stream_retention import set_stream_policy
+        try:
+            if not isinstance(payload.body, dict):
+                raise ValueError("storage_monitor must be an object")
+            set_stream_policy(body, payload.body)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif "." in key:
         set_by_path(body, key, payload.body)
     else:
         body[key] = payload.body

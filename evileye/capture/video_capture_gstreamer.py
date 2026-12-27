@@ -59,7 +59,6 @@ class VideoCaptureGStreamer(
     GStreamerCaptureFramesMixin,
     VideoCaptureBase,
 ):
-    _recording_fs_error_logged = set()
 
     def __init__(self, config=None):
         super().__init__(plugin_config=config)
@@ -222,6 +221,8 @@ class VideoCaptureGStreamer(
         params = super().get_params_impl()
         try:
             params['apiPreference'] = self.params.get('apiPreference', 'CAP_GSTREAMER')
+            if 'rtsp_transport' in self.params:
+                params['rtsp_transport'] = self._rtsp_protocol
             params['gstreamer_available'] = self.gstreamer_available
             params['loop_play'] = self.loop_play
             params['split'] = self.split_stream
@@ -495,6 +496,10 @@ class VideoCaptureGStreamer(
         """
         Implementation of EvilEyeBase set_params_impl.
         """
+        transport = self.params.get("rtsp_transport", "udp+tcp")
+        if transport not in ("udp+tcp", "tcp"):
+            raise ValueError("rtsp_transport must be 'udp+tcp' or 'tcp'")
+        self._rtsp_protocol = transport
         super().set_params_impl()
 
     def start(self):
@@ -522,7 +527,7 @@ class VideoCaptureGStreamer(
                 and self.recording_params.enabled
                 and self.recording_params.continuous_recording_enabled
             )
-            if continuous_enabled:
+            if continuous_enabled and not self._recording_disabled_due_to_fs:
                 # Check if recording is integrated in pipeline (GStreamer) or separate (OpenCV)
                 is_gstreamer = 'gstreamer' in self.__class__.__name__.lower()
                 if is_gstreamer:

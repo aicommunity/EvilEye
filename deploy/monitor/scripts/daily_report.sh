@@ -11,9 +11,8 @@ REPORT_FILE="$MONITOR_DIR/reports/${REPORT_DATE}.md"
 MAIN_LOG="$(latest_main_log)"
 mkdir -p "$MONITOR_DIR/reports"
 
-python3 - "$REPORT_DATE" "$REPORT_FILE" "$MONITOR_DIR" "$MAIN_LOG" <<'PY'
+"$WATCHDOG_PYTHON" - "$REPORT_DATE" "$REPORT_FILE" "$MONITOR_DIR" "$MAIN_LOG" <<'PY'
 import json
-import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -28,33 +27,38 @@ state = {}
 if state_file.exists():
     state = json.loads(state_file.read_text(encoding="utf-8"))
 
-journal_entries = []
+day_entries = []
 if journal.exists():
-    for line in journal.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
+    with journal.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if report_date not in line:
+                continue
             try:
-                journal_entries.append(json.loads(line))
+                entry = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if entry.get("timestamp", "").startswith(report_date):
+                day_entries.append(entry)
 
-day_entries = [e for e in journal_entries if e.get("timestamp", "").startswith(report_date)]
-incidents = sorted([p for p in incidents_dir.iterdir() if p.is_dir() and not p.name.startswith(".")])
-day_incidents = [p for p in incidents if p.name.startswith(report_date.replace("-", "")) or report_date in (p / "summary.txt").read_text(encoding="utf-8", errors="replace") if (p / "summary.txt").exists()]
+# Legacy bundles have UTC names, new entries identify both transitions in local time.
+day_incidents = sorted(p for p in incidents_dir.glob(report_date.replace("-", "") + "*") if p.is_dir())
+transitions = [e for e in day_entries if e.get("transition") in ("opened", "recovered")]
 
 restart_lines = []
 oom_lines = []
 scheduler_stop = []
 if main_log and Path(main_log).exists():
-  text = Path(main_log).read_text(encoding="utf-8", errors="replace")
-  for line in text.splitlines():
-    if report_date.replace("-", "-") in line or report_date[:4] + report_date[5:7] + report_date[8:10] in line:
-      if "terminating process pid=" in line and "scheduled restart" in line:
-        restart_lines.append(line)
-      if "CUDA out of memory" in line or "CudaOutOfMemoryError" in line:
-        oom_lines.append(line)
-      if "stopping scheduler loop" in line:
-        scheduler_stop.append(line)
+    compact = report_date.replace("-", "")
+    with Path(main_log).open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if report_date not in line and compact not in line:
+                continue
+            if "terminating process pid=" in line and "scheduled restart" in line:
+                restart_lines.append(line)
+            if "CUDA out of memory" in line or "CudaOutOfMemoryError" in line:
+                oom_lines.append(line)
+            if "stopping scheduler loop" in line:
+                scheduler_stop.append(line)
 
 status_counts = {}
 for e in day_entries:
@@ -77,7 +81,10 @@ lines = [
 for k, v in sorted(status_counts.items()):
     lines.append(f"- {k}: {v}")
 
-lines += ["", "## Incidents today", f"- Count: {len(day_incidents)}"]
+lines += ["", "## Incident transitions (local time)"]
+for entry in transitions:
+    lines.append(f"- {entry['timestamp']} {entry['transition']} `{entry.get('incident_id')}`")
+lines += ["", "## Incident bundles (UTC)", f"- Count: {len(day_incidents)}"]
 for inc in day_incidents:
     summary = (inc / "summary.txt").read_text(encoding="utf-8", errors="replace") if (inc / "summary.txt").exists() else ""
     reason = ""

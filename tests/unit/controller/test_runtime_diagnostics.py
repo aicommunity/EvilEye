@@ -24,6 +24,20 @@ def _controller():
     return ctrl
 
 
+def test_headless_storage_lifecycle_does_not_depend_on_config_save(tmp_path):
+    ctrl = _controller()
+    params = {"database": {"image_dir": str(tmp_path)}, "storage_monitor": {"initial_delay_seconds": 60}}
+    ctrl._configure_storage(params)
+    old = ctrl.storage_monitor
+    old.start()
+    snapshot = ctrl._handle_control_command({"cmd": "get_runtime_stats"})["stats"]["components"]["storage"]
+    assert snapshot["running"] and snapshot["mode"] == "preview"
+    ctrl._configure_storage({**params, "storage_monitor": {"enabled": False}})
+    assert not old.get_runtime_stats()["running"]
+    ctrl.storage_monitor.start()
+    assert not ctrl.storage_monitor.get_runtime_stats()["running"]
+
+
 def test_runtime_stats_control_command_aggregates_pipeline_and_event_health():
     result = _controller()._handle_control_command({"cmd": "get_runtime_stats"})
 
@@ -60,6 +74,10 @@ def test_runtime_stats_control_command_reports_provider_failure_as_degraded():
 
 
 def test_runtime_stats_control_command_round_trips_over_control_ipc(monkeypatch, tmp_path):
+    import socket
+    import pytest
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("This controller IPC transport requires Unix domain sockets")
     socket_path = tmp_path / "control.sock"
     monkeypatch.setattr(control_ipc, "control_socket_path", lambda: socket_path)
     server = control_ipc.ControlIpcServer()

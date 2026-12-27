@@ -79,8 +79,10 @@ Deployment completed successfully!
 
 ### `credentials.json`
 Скопированный из `evileye/credentials_proto.json` файл с шаблоном учетных данных.
-`deploy` не создаёт bootstrap admin в открытом виде: первый web admin генерируется
-при первом старте сервера, пароль печатается в лог, после входа требуется его смена.
+При первом запуске сервера пароль `admin` сохраняется в файле
+`web_admin_bootstrap_password.txt` рядом с `credentials.json`. После входа
+смените пароль. [Повтор первого запуска](WEB_UI_GUIDE.md#first-login-and-recovery)
+возможен до создания учётной записи.
 
 ```json
 {
@@ -148,7 +150,7 @@ Deployment completed successfully!
 
 3. **Первый вход и Basic Setup:**
    - открыть `http://<host>:8181` или `https://…` (если включили TLS)
-   - войти как `admin` с bootstrap-паролем из лога первого старта
+   - войти как `admin` с паролем из файла `web_admin_bootstrap_password.txt`
    - сменить пароль
    - в разделе **Настройка** сохранить Basic Setup в `configs/system.json`
 

@@ -35,6 +35,20 @@ def test_builtin_schema_checks_types_ranges_and_enum_but_preserves_unknown_field
         plugin_registry.validate_module_config("ObjectDetectorYolo", {"execution_mode": "gpu"})
 
 
+@pytest.mark.parametrize("selection", [[], [0, "Cam2"], {"0": True, "Cam2": False}])
+def test_recording_accepts_selection_formats_supported_by_config_service(selection):
+    register_builtins()
+    cfg = {"record": {"enabled_sources": selection, "required_mount": "/media/archive"}}
+    assert plugin_registry.validate_module_config("VideoCaptureGStreamer", cfg) == cfg
+
+
+@pytest.mark.parametrize("selection", [[True], {"0": "false"}, 2])
+def test_recording_rejects_ambiguous_source_selections(selection):
+    register_builtins()
+    with pytest.raises(PluginError, match="enabled_sources"):
+        plugin_registry.validate_module_config("VideoCaptureGStreamer", {"record": {"enabled_sources": selection}})
+
+
 def test_builtin_pipeline_config_schema_rejects_invalid_fanout_values():
     register_builtins()
     for policy in ("forward_partial", "drop_frame"):

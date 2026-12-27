@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -248,35 +250,74 @@ def test_pipeline_restart_hold_grace_not_manual(tmp_path: Path):
     assert stop.call_args.kwargs.get("hold") is not True
 
 
-def test_spawn_direct_systemd_run_includes_no_block(tmp_path: Path):
-    from evileye.stack_control import spawn_direct_pipeline
+@pytest.mark.parametrize("managed", [False, True])
+def test_systemd_scope_returns_after_exec_without_waiting_for_pipeline_exit(tmp_path: Path, managed):
+    from evileye.stack_control import _spawn_pipeline_scope, spawn_direct_pipeline
+    from evileye.watchdog_native import pid_record_path
 
     cfg = tmp_path / "configs" / "cam.json"
     cfg.parent.mkdir(parents=True)
     cfg.write_text("{}", encoding="utf-8")
     (tmp_path / "monitor").mkdir(parents=True)
 
-    mock_run = MagicMock(return_value=MagicMock(returncode=0, stdout="", stderr=""))
-    with patch("evileye.stack_control.should_use_managed_launch", return_value=False), patch(
-        "evileye.stack_control.gui_default", return_value=False
-    ), patch("evileye.stack_control.shutil.which", side_effect=lambda n: "/bin/systemd-run" if n == "systemd-run" else None), patch(
-        "evileye.stack_control.sys.platform", "linux"
-    ), patch("evileye.stack_control.subprocess.run", mock_run), patch(
-        "evileye.watchdog_native.stop_evileye_run_scope"
-    ), patch(
-        "evileye.stack_control._poll_cli_or_child_pid", return_value=4242
+    cmd = ([sys.executable, str(tmp_path / "evileye" / "process.py"), "--config", str(cfg)]
+           if managed else [sys.executable, "-m", "evileye.cli_wrapper", "run", str(cfg), "--no-gui"])
+    # --scope changes the image of the same, still running PID. The first
+    # snapshot already contains the target argv but belongs to systemd-run.
+    proc = MagicMock(pid=4242)
+    proc.poll.return_value = None
+    owner = MagicMock()
+    owner.cwd.return_value = str(tmp_path)
+    owner.cmdline.side_effect = [["systemd-run", "--scope", *cmd], cmd]
+    with (
+        patch("evileye.stack_control.shutil.which", return_value="/bin/systemd-run"),
+        patch("evileye.stack_control.sys.platform", "linux"),
+        patch("evileye.stack_control.subprocess.Popen", return_value=proc) as popen,
+        patch("evileye.stack_control.subprocess.run", side_effect=AssertionError("waited for exit")),
+        patch("evileye.stack_control.threading.Thread") as thread,
+        patch("evileye.stack_control.time.sleep") as sleep,
+        patch("psutil.Process", return_value=owner),
+        patch("evileye.watchdog_native.stop_evileye_run_scope") as stop,
     ):
-        result = spawn_direct_pipeline(str(cfg), site_dir=tmp_path, detach=True, gui=False)
-
-    assert result.mode == "direct-detach"
-    assert result.pid == 4242
-    argv = mock_run.call_args.args[0]
+        if managed:
+            assert _spawn_pipeline_scope(
+                cmd, config_path=cfg, root=tmp_path, env={"EVILEYE_INTERNAL_TOKEN": "fixture"}, managed=True,
+            ) == 4242
+        else:
+            result = spawn_direct_pipeline(str(cfg), site_dir=tmp_path, detach=True, gui=False)
+            assert result.mode == "direct-detach"
+            assert result.pid == 4242
+    stop.assert_not_called()
+    proc.wait.assert_not_called()
+    sleep.assert_called_once()
+    thread.return_value.start.assert_called_once()
+    assert thread.call_args.kwargs["target"] == proc.wait
+    record = json.loads(pid_record_path(tmp_path, str(cfg)).read_text())
+    assert record["child" if managed else "cli"] == 4242
+    argv = popen.call_args.args[0]
+    assert argv[-len(cmd):] == cmd
+    assert not any("fixture" in arg for arg in argv)
+    assert popen.call_args.kwargs["close_fds"]
+    assert popen.call_args.kwargs["start_new_session"]
+    assert "--scope" in argv
     assert "--no-block" in argv
     assert "--collect" in argv
     assert any(a.startswith("--unit=evileye-run-cam") for a in argv)
     assert "-p" in argv
     assert "MemoryMax=45G" in argv
     assert "MemoryHigh=35G" in argv
+
+
+@pytest.mark.parametrize("code", [0, 1, -7])
+def test_systemd_scope_exit_before_exec_is_not_a_success(tmp_path: Path, code):
+    from evileye.stack_control import _spawn_pipeline_scope
+
+    with patch("evileye.stack_control.subprocess.Popen") as popen:
+        popen.return_value.poll.return_value = code
+        with pytest.raises(RuntimeError, match=f"code {code}"):
+            _spawn_pipeline_scope(["python"], config_path=tmp_path / "a.json", root=tmp_path,
+                                  env={}, managed=True)
+    assert not (tmp_path / "monitor" / "pids").exists()
 
 
 def test_spawn_direct_foreground_waits(tmp_path: Path):

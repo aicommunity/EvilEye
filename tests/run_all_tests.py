@@ -1,71 +1,54 @@
 #!/usr/bin/env python3
-"""
-Скрипт для запуска всех тестов (unit и integration).
-"""
+"""Run the selected test directories without falling back to pytest discovery."""
 
-import sys
-import subprocess
-from pathlib import Path
 import argparse
+import subprocess
+import sys
+from pathlib import Path
 
-def run_tests(test_type=None, category=None, verbose=False, coverage=False):
-    """Запускает тесты."""
-    tests_dir = Path(__file__).parent
-    
-    # Определяем пути для pytest
-    if test_type == 'unit':
-        test_paths = [str(tests_dir / 'unit')]
-    elif test_type == 'integration':
-        test_paths = [str(tests_dir / 'integration')]
-    else:
-        test_paths = [str(tests_dir / 'unit'), str(tests_dir / 'integration')]
-    
-    # Фильтруем по категории если указана
-    if category:
-        test_paths = [path for path in test_paths if category in path or Path(path).name == category]
-    
-    # Собираем команду pytest
-    cmd = ['python3', '-m', 'pytest']
-    
-    if verbose:
-        cmd.append('-v')
-    else:
-        cmd.append('-q')
-    
+TESTS_DIR = Path(__file__).resolve().parent
+KINDS = ("unit", "integration")
+
+
+def run_tests(test_type=None, category=None, verbose=False, coverage=False, *, parallel=False, markers=None):
+    roots = [TESTS_DIR / kind for kind in KINDS if test_type in (None, kind)]
+    paths = [root for root in roots if root.is_dir()]
+    if category is not None:
+        categories = [
+            child for root in paths for child in root.iterdir()
+            if child.is_dir() and not child.is_symlink() and not child.name.startswith((".", "_"))
+        ]
+        paths = [child for child in categories if child.name == category]
+        if not paths:
+            names = ", ".join(sorted({child.name for child in categories}))
+            print(f"Unknown category {category!r}. Available categories: {names}", file=sys.stderr)
+            return 2
+    if not paths:
+        print(f"No matching test directories for {test_type!r}", file=sys.stderr)
+        return 2
+
+    cmd = [sys.executable, "-m", "pytest", "-v" if verbose else "-q"]
     if coverage:
-        cmd.extend(['--cov=evileye', '--cov-report=html', '--cov-report=term'])
-    
-    cmd.extend(test_paths)
-    
-    print(f"Running tests: {' '.join(cmd)}")
-    print("=" * 80)
-    
-    result = subprocess.run(cmd, cwd=tests_dir.parent)
-    return result.returncode
+        cmd.extend(["--cov=evileye", "--cov-report=html", "--cov-report=term"])
+    if parallel:
+        cmd.extend(["-n", "auto"])
+    if markers:
+        cmd.extend(["-m", markers])
+    cmd.extend(str(path) for path in paths)
+    print(f"Running tests: {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, cwd=TESTS_DIR.parent, check=False).returncode
+
 
 def main():
-    """Главная функция."""
-    parser = argparse.ArgumentParser(description='Run all tests')
-    parser.add_argument('--type', choices=['unit', 'integration'], 
-                       help='Run only unit or integration tests')
-    parser.add_argument('--category', 
-                       help='Run tests for specific category (capture, detection, etc.)')
-    parser.add_argument('-v', '--verbose', action='store_true',
-                       help='Verbose output')
-    parser.add_argument('--coverage', action='store_true',
-                       help='Generate coverage report')
-    
-    args = parser.parse_args()
-    
-    exit_code = run_tests(
-        test_type=args.type,
-        category=args.category,
-        verbose=args.verbose,
-        coverage=args.coverage
-    )
-    
-    sys.exit(exit_code)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--type", dest="test_type", choices=KINDS)
+    parser.add_argument("--category", help="Exact subdirectory name, e.g. capture or detection")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    parser.add_argument("--coverage", action="store_true")
+    parser.add_argument("-p", "--parallel", action="store_true")
+    parser.add_argument("-m", "--markers")
+    sys.exit(run_tests(**vars(parser.parse_args())))
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     main()
-

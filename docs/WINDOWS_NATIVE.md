@@ -40,7 +40,7 @@ $env:EVILEYE_SITE_DIR = (Get-Location).Path
 
 evileye deploy
 evileye service install
-# Open http://127.0.0.1:8181 (or https://…) — admin bootstrap password is in the server log
+# Open http://127.0.0.1:8181 and use the site file web_admin_bootstrap_password.txt for admin
 ```
 
 Sample pipeline:

@@ -88,6 +88,9 @@ class AttributeClassifier:
                     class_id: attr_name
                     for attr_name, class_id in name_to_id.items()
                 }
+            warmup = getattr(self._yolo_runtime, "warmup", None)
+            if context is not None and config.get("warmup_on_start", True) and callable(warmup):
+                warmup()
         return self
 
     def _plugin_frame_image(self, frame):

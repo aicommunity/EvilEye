@@ -17,7 +17,19 @@ from .gstreamer_capture_common import (
     threading,
     time,
 )
-from .gstreamer_capture_recording import _RecordingFilesystemError
+from .gstreamer_capture_recording import (
+    _RecordingFilesystemError,
+    prepare_recording,
+    raise_on_recording_start_failure,
+    recording_enabled,
+    recording_storage_error,
+    suspend_recording,
+)
+
+# The capture worker has 2 s to exit in process mode. The outer limit also
+# bounds a blocked native pad.send_event(), not just the subsequent bus wait.
+_RECORDING_STOP_BUDGET_SEC = 1.5
+_RECORDING_EOS_WAIT_SEC = 1.0
 
 # Keep strong refs to Gst objects that timed out while leaving PLAYING/PAUSED.
 # Dropping the last Python ref in that state aborts the process (g_mutex_clear).
@@ -35,6 +47,16 @@ _DEFERRED_SPLITMUX_MIN_AGE_SEC = 20.0
 _orphan_reaper_stop = threading.Event()
 _orphan_reaper_thread: threading.Thread | None = None
 _orphan_log = logging.getLogger(__name__)
+
+
+def _drop_capture_references(capture) -> None:
+    """Caller holds frame_lock. A split frame may already be queued for inference."""
+    while not capture.frame_buffer.empty():
+        try:
+            capture.frame_buffer.get_nowait()
+        except Empty:
+            break
+    capture.last_frame = None
 
 
 class GStreamerCapturePipelineMixin:
@@ -514,11 +536,7 @@ class GStreamerCapturePipelineMixin:
 
         # If continuous recording is enabled, use tee to split stream: one to appsink, one to recording
         # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-        continuous_enabled = bool(
-            self.recording_params
-            and self.recording_params.enabled
-            and self.recording_params.continuous_recording_enabled
-        )
+        continuous_enabled = recording_enabled(self)
         if continuous_enabled:
             # Use tee to split stream
             # NOTE: tee requires queues on each branch to avoid blocking
@@ -553,7 +571,7 @@ class GStreamerCapturePipelineMixin:
         """
         Build multiple pipeline candidates for IP cameras (H265, H264).
         Returns list of pipeline strings to try in order.
-        Uses UDP protocol by default, never switches to TCP automatically.
+        Use the configured transport on every attempt, including reconnects.
         """
         if self.source_type != CaptureDeviceType.IpCamera:
             return [self._build_pipeline()]
@@ -573,11 +591,7 @@ class GStreamerCapturePipelineMixin:
         # (Note: _build_pipeline_candidates is only called for IpCamera, so sync is always true here)
         common_tail = " ! videoconvert"
         # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-        continuous_enabled = bool(
-            self.recording_params
-            and self.recording_params.enabled
-            and self.recording_params.continuous_recording_enabled
-        )
+        continuous_enabled = recording_enabled(self)
         if continuous_enabled:
             common_tail += " ! tee name=t"
             common_tail += " t. ! queue max-size-buffers=10 max-size-bytes=0 max-size-time=0 ! video/x-raw,format=BGR ! appsink name=sink emit-signals=true wait-on-eos=false enable-last-sample=false sync=true max-buffers=3 drop=true"
@@ -594,17 +608,29 @@ class GStreamerCapturePipelineMixin:
             f"{base_rtsp} ! rtph265depay ! h265parse ! avdec_h265{common_tail}"
         )
 
-        # Starting PLAYING is asynchronous for RTSP, so the first candidate must
-        # match the common codec or the pipeline can reconnect forever before a
-        # later candidate gets a chance. Prefer H.264 when no camera credentials
-        # identify the H.265-oriented camera configuration; keep the established
-        # H.265-first order for authenticated cameras.
-        if self.username and self.password:
+        # Preserve the initial order. PLAYING is asynchronous: a codec mismatch
+        # can surface on the bus after this candidate loop has already returned.
+        preferred = getattr(self, "_rtsp_codec_hint", None)
+        if preferred == "h265" or (preferred is None and self.username and self.password):
             candidates.extend((h265_candidate, h264_candidate))
         else:
             candidates.extend((h264_candidate, h265_candidate))
 
         return candidates
+
+    def _retry_other_rtsp_codec(self, bus, debug: str) -> bool:
+        """Only change the next attempt for an unlinked, still negotiating source."""
+        if self.source_type != CaptureDeviceType.IpCamera or "not-linked" not in debug.lower():
+            return False
+        with self.conn_mutex:
+            codec = getattr(self, "_pending_rtsp_codec", None)
+            if codec is None or bus != self.bus:
+                return False
+            self._pending_rtsp_codec = None
+            self._rtsp_codec_hint = "h264" if codec == "h265" else "h265"
+        self.logger.info("RTSP input did not link for %s, trying %s on reconnect",
+                         self.source_names, self._rtsp_codec_hint)
+        return True
 
     def _gst_has(self, element_name: str) -> bool:
         """Check if GStreamer element factory exists."""
@@ -632,15 +658,35 @@ class GStreamerCapturePipelineMixin:
         """
         result = self.pipeline.set_state(Gst.State.PLAYING)
         if result == Gst.StateChangeReturn.FAILURE:
+            raise_on_recording_start_failure(self)
             raise RuntimeError("Failed to start GStreamer pipeline")
         if result != Gst.StateChangeReturn.ASYNC or not wait_for_async:
             return
 
         result, _state, _pending = self.pipeline.get_state(10 * Gst.SECOND)
         if result == Gst.StateChangeReturn.FAILURE:
+            raise_on_recording_start_failure(self)
             raise RuntimeError("GStreamer pipeline failed during startup")
         if result == Gst.StateChangeReturn.ASYNC:
             raise TimeoutError("GStreamer pipeline startup exceeded 10 seconds")
+
+    def _resume_file_before_play(self) -> None:
+        """Seek only on a fresh pipeline without a recorder, before PLAYING."""
+        target = getattr(self, "_recording_resume_ns", None)
+        self._recording_skip_before = target
+        self._recording_next_file_ns = None
+        if not target:
+            return
+        result = self.pipeline.set_state(Gst.State.PAUSED)
+        if result == Gst.StateChangeReturn.ASYNC:
+            result, _, _ = self.pipeline.get_state(2 * Gst.SECOND)
+        if result == Gst.StateChangeReturn.SUCCESS and self.pipeline.seek_simple(
+            Gst.Format.TIME, Gst.SeekFlags.FLUSH | Gst.SeekFlags.ACCURATE, target
+        ):
+            self.logger.info("Resuming file capture at %.3f s after recording failure", target / Gst.SECOND)
+        else:
+            # The appsink suppresses previously delivered samples for non-seekable files.
+            self.logger.warning("File seek unavailable. Suppressing duplicate frames until %.3f s", target / Gst.SECOND)
 
     def _init_pipeline(self):
         """
@@ -669,6 +715,7 @@ class GStreamerCapturePipelineMixin:
             self._teardown_pipeline("reinit_before_init", join_main_loop=True)
             if self._reconnect_teardown_still_running():
                 raise RuntimeError("GStreamer teardown still running")
+        prepare_recording(self)
         try:
             with self.pipeline_lock:
                 # For IP cameras, try multiple pipeline candidates
@@ -717,6 +764,7 @@ class GStreamerCapturePipelineMixin:
 
                                 # Setup bus
                                 self.bus = self.pipeline.get_bus()
+                                self._pending_rtsp_codec = "h265" if " ! rtph265depay !" in candidate_str else "h264"
                                 if self.bus is not None:
                                     try:
                                         self.bus.add_signal_watch()
@@ -736,53 +784,16 @@ class GStreamerCapturePipelineMixin:
 
                                 # Setup recording branch if continuous recording enabled
                                 # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-                                continuous_enabled = bool(
-                                    self.recording_params
-                                    and self.recording_params.enabled
-                                    and self.recording_params.continuous_recording_enabled
-                                )
+                                continuous_enabled = recording_enabled(self)
                                 if continuous_enabled and not attempted_without_recording:
                                     try:
                                         self._setup_recording_branch()
-                                    except _RecordingFilesystemError as e:
-                                        # Disable recording due to FS issues, log once, and retry without recording
-                                        self._recording_disabled_due_to_fs = True
-                                        try:
-                                            if self.recording_params:
-                                                self.recording_params.enabled = False
-                                                self.recording_params.continuous_recording_enabled = False
-                                        except Exception:
-                                            pass
-                                        # Log once per source set
-                                        try:
-                                            src_key = tuple(self.source_names) if self.source_names else str(
-                                                self.source_address)
-                                        except Exception:
-                                            src_key = str(self.source_address)
-                                        if src_key not in self.__class__._recording_fs_error_logged:
-                                            self.__class__._recording_fs_error_logged.add(src_key)
-                                            self.logger.warning(
-                                                f"Recording disabled for {self.source_names} due to output path error: {e}. "
-                                                f"Video capture will continue without recording."
-                                            )
-                                        # Rebuild candidate without recording (no tee/recording_queue)
-                                        try:
-                                            new_candidates = self._build_pipeline_candidates()
-                                            # Preserve codec preference for this candidate
-                                            if "rtph265depay" in candidate_str:
-                                                codec_token = "rtph265depay"
-                                            elif "rtph264depay" in candidate_str:
-                                                codec_token = "rtph264depay"
-                                            else:
-                                                codec_token = None
-                                            if codec_token:
-                                                matched = [c for c in new_candidates if codec_token in c]
-                                                candidate_str = matched[0] if matched else new_candidates[0]
-                                            else:
-                                                candidate_str = new_candidates[0]
-                                        except Exception:
-                                            # Fallback: just disable tee by trying to re-init with new candidates list
-                                            pass
+                                    except _RecordingFilesystemError:
+                                        suspend_recording(self)
+                                        # Both codec candidates must lose their tee. Preserve order
+                                        # and retry this codec before moving to the next one.
+                                        candidates[:] = self._build_pipeline_candidates()
+                                        candidate_str = candidates[i - 1]
                                         attempted_without_recording = True
                                         continue
                                     except Exception as e:
@@ -802,6 +813,8 @@ class GStreamerCapturePipelineMixin:
                             # the GLib bus loop is running.
                             try:
                                 self._set_pipeline_playing(wait_for_async=False)
+                            except _RecordingFilesystemError:
+                                raise
                             except RuntimeError as e:
                                 last_error = f"Failed to start pipeline candidate {i}: {self._format_gst_diagnostic(e)}"
                                 continue
@@ -812,6 +825,8 @@ class GStreamerCapturePipelineMixin:
                                 self.logger.info(f"Pipeline candidate {i} succeeded!")
                             break
 
+                        except _RecordingFilesystemError:
+                            raise
                         except Exception as e:
                             details = self._format_gst_diagnostic(e)
                             self.logger.warning(f"Error with pipeline candidate {i}: {details}")
@@ -849,11 +864,7 @@ class GStreamerCapturePipelineMixin:
                     self._connect_appsink_callback()
 
                     # `enabled` is a master switch. Continuous recording must be explicitly enabled.
-                    continuous_enabled = bool(
-                        self.recording_params
-                        and self.recording_params.enabled
-                        and self.recording_params.continuous_recording_enabled
-                    )
+                    continuous_enabled = recording_enabled(self)
                     if continuous_enabled:
                         try:
                             self._setup_recording_branch()
@@ -868,25 +879,7 @@ class GStreamerCapturePipelineMixin:
                                         raise RuntimeError(
                                             "Recording branch setup incomplete: recording_queue not linked")
                         except _RecordingFilesystemError as e:
-                            # Disable recording and rebuild pipeline without tee/recording_queue
-                            self._recording_disabled_due_to_fs = True
-                            try:
-                                if self.recording_params:
-                                    self.recording_params.enabled = False
-                                    self.recording_params.continuous_recording_enabled = False
-                            except Exception:
-                                pass
-                            try:
-                                src_key = tuple(self.source_names) if self.source_names else str(self.source_address)
-                            except Exception:
-                                src_key = str(self.source_address)
-                            if src_key not in self.__class__._recording_fs_error_logged:
-                                self.__class__._recording_fs_error_logged.add(src_key)
-                                self.logger.warning(
-                                    f"Recording disabled for {self.source_names} due to output path error: {e}. "
-                                    f"Video capture will continue without recording."
-                                )
-
+                            suspend_recording(self)
                             # Recreate pipeline without recording. NULL stays outside the lock.
                             stale_pipeline = self.pipeline
                             self.pipeline = None
@@ -927,7 +920,10 @@ class GStreamerCapturePipelineMixin:
 
                     # Finite sources can preroll synchronously, with a hard timeout.
                     # Recording branch must be fully set up before this point.
+                    if self.source_type == CaptureDeviceType.VideoFile:
+                        self._resume_file_before_play()
                     self._set_pipeline_playing(wait_for_async=True)
+                    self._recording_resume_ns = None
 
                 # Query duration for VideoFile
                 if self.source_type == CaptureDeviceType.VideoFile:
@@ -953,6 +949,11 @@ class GStreamerCapturePipelineMixin:
                 self._perf_pts_count = 0
                 self._perf_frame_buffer_full = 0
 
+        except _RecordingFilesystemError:
+            suspend_recording(self)
+            self._teardown_pipeline("recording_storage_unavailable", join_main_loop=False)
+            self._init_pipeline()
+            return
         except Exception as e:
             is_video_file = self.source_type == CaptureDeviceType.VideoFile
             uses_hardware_decoder = bool(
@@ -1057,19 +1058,7 @@ class GStreamerCapturePipelineMixin:
                                 # Drop python-side frames immediately.
                                 try:
                                     with self.frame_lock:
-                                        while not self.frame_buffer.empty():
-                                            try:
-                                                frame = self.frame_buffer.get_nowait()
-                                                if frame is not None:
-                                                    frame.image = None
-                                            except Empty:
-                                                break
-                                        if self.last_frame is not None:
-                                            try:
-                                                self.last_frame.image = None
-                                            except Exception:
-                                                pass
-                                            self.last_frame = None
+                                        _drop_capture_references(self)
                                 except Exception:
                                     pass
 
@@ -1152,12 +1141,24 @@ class GStreamerCapturePipelineMixin:
                     if self.run_flag and not self._reconnecting:
                         threading.Thread(target=self._reconnect_loop, daemon=True).start()
                 else:
+                    # The bus watch already consumed this terminal EOS. A
+                    # loop with a flushing seek may reuse the same generation.
+                    if bus == getattr(self, "bus", None):
+                        self._eos_generation = getattr(self, "_pipeline_generation", None)
                     self.finished = True
                     self.is_working = False
             elif msg_type == Gst.MessageType.ERROR:
+                # A detached bus may still deliver errors from the previous pipeline.
+                if bus != self.bus or getattr(self, "_recording_rebuild_pending", False):
+                    return
                 err, debug = message.parse_error()
+                if recording_storage_error(self, err, debug):
+                    # GLib callbacks must never stop, relink or rebuild the live tee.
+                    suspend_recording(self, rebuild=True)
+                    return
                 err_str = str(err)
                 debug_str = str(debug)
+                retry_codec = self._retry_other_rtsp_codec(bus, debug_str)
 
                 # Проверяем, является ли это "Internal data stream error" от udpsrc
                 is_udp_stream_error = (
@@ -1168,7 +1169,7 @@ class GStreamerCapturePipelineMixin:
                 # Получаем значение ignore_udp_stream_errors из конфига
                 ignore_udp_errors = getattr(self.capture_config, 'ignore_udp_stream_errors', True)
 
-                if is_udp_stream_error and ignore_udp_errors:
+                if is_udp_stream_error and ignore_udp_errors and not retry_codec:
                     # Это временная потеря UDP пакетов - не критично
                     now = time.time()
                     self._udp_error_count += 1
@@ -1427,8 +1428,11 @@ class GStreamerCapturePipelineMixin:
                     "appsink": None,
                     "skipped": True,
                 }
+            stop_event = getattr(self, "stop_event", None)
             state = {
                 "reason": reason,
+                "graceful_stop": reason == "release" and stop_event is not None and stop_event.is_set(),
+                "already_eos": getattr(self, "_eos_generation", None) == current,
                 "generation": int(getattr(self, "_pipeline_generation", 0)),
                 "pipeline": self.pipeline,
                 "bus": self.bus,
@@ -1451,6 +1455,24 @@ class GStreamerCapturePipelineMixin:
             self.is_working = False
             self._last_sample_wall_ts = 0.0
         return state
+
+    def _drain_recording_on_stop(self, pipeline, bus) -> bool:
+        """Drain both tee branches while the encoder, muxer and paths are still attached."""
+        try:
+            # Start downstream of rtspsrc so a camera that has stopped sending
+            # packets cannot prevent a local end-of-stream. Both sinks must
+            # finish before the pipeline posts its aggregate EOS.
+            tee = pipeline.get_by_name("t")
+            sink = tee.get_static_pad("sink") if tee is not None else None
+            if bus is None or sink is None or not sink.send_event(Gst.Event.new_eos()):
+                return False
+            message = bus.timed_pop_filtered(
+                int(_RECORDING_EOS_WAIT_SEC * Gst.SECOND), Gst.MessageType.EOS | Gst.MessageType.ERROR
+            )
+            return bool(message is not None and message.type == Gst.MessageType.EOS and message.src == pipeline)
+        except Exception as exc:
+            self.logger.warning("Could not drain recording on shutdown for %s: %s", self.source_names, exc)
+            return False
 
     def _native_teardown_body(self, state: dict, *, join_main_loop: bool) -> None:
         """GStreamer cleanup of an already-detached pipeline. Does not hold lifecycle locks."""
@@ -1503,10 +1525,6 @@ class GStreamerCapturePipelineMixin:
                     bus.remove_signal_watch()
                 except Exception:
                     pass
-                try:
-                    bus.set_flushing(True)
-                except Exception:
-                    pass
         except Exception:
             pass
 
@@ -1519,13 +1537,30 @@ class GStreamerCapturePipelineMixin:
         except Exception:
             abandoned = not self._generation_is_current(generation)
 
-        # Capture-pipeline teardowns must not finalize/NULL an open splitmux:
-        # qtmux/mp4mux rewrites incomplete fragments to 0B. Live evidence:
-        # _flush_recording_queue's set_state(NULL) on recording_queue alone
-        # zeroed a 96MB Cam4 fragment within ~10ms of teardown start.
-        # Strategy: detach (not NULL) the recording branch first, then NULL the
-        # capture/RTSP pipeline so orphan storms cannot keep UDP/decode alive.
-        had_recorder = state.get("recorder") is not None
+        # A flush or NULL before confirmed EOS can truncate the open MP4.
+        # Reconnect, cancellation and failed drains keep the detached fallback.
+        recorder = state.get("recorder")
+        had_recorder = recorder is not None
+        drained = False
+        if had_recorder and state.get("graceful_stop") and not abandoned:
+            # A negotiating RTSP source may never have produced a GOP. Sending
+            # EOS into that empty splitmuxsink can abort the entire process
+            # in check_completed_gop. Use the existing detach path instead.
+            has_input = getattr(recorder, "has_muxed_input", True)
+            drained = state.get("already_eos") or (
+                has_input and self._drain_recording_on_stop(pipeline, bus)
+            )
+            if drained:
+                self.logger.info("Recording EOS confirmed for %s", self.source_names)
+            elif not has_input:
+                self.logger.info("Skipping EOS for recording without input for %s", self.source_names)
+            else:
+                self.logger.warning("Recording EOS unconfirmed on shutdown for %s", self.source_names)
+        if bus is not None:
+            try:
+                bus.set_flushing(True)
+            except Exception:
+                pass
         if not had_recorder:
             try:
                 self._flush_recording_queue(pipeline, generation)
@@ -1539,7 +1574,8 @@ class GStreamerCapturePipelineMixin:
                     recorder.stop_with_pipeline(
                         pipeline=pipeline,
                         Gst=Gst,
-                        finalize=False,
+                        finalize=drained,
+                        pipeline_eos=drained,
                         cancel_event=getattr(self, "_teardown_cancel", None),
                     )
                 except Exception:
@@ -1549,25 +1585,13 @@ class GStreamerCapturePipelineMixin:
             pass
 
         splitmux_attached = bool(
-            had_recorder and self._pipeline_has_attached_splitmux(pipeline)
+            had_recorder and not drained and self._pipeline_has_attached_splitmux(pipeline)
         )
 
         if self._generation_is_current(generation):
             try:
                 with self.frame_lock:
-                    while not self.frame_buffer.empty():
-                        try:
-                            frame = self.frame_buffer.get_nowait()
-                            if frame is not None:
-                                frame.image = None
-                        except Empty:
-                            break
-                    if self.last_frame is not None:
-                        try:
-                            self.last_frame.image = None
-                        except Exception:
-                            pass
-                        self.last_frame = None
+                    _drop_capture_references(self)
                     self._fps_times.clear()
             except Exception:
                 pass
@@ -1697,6 +1721,8 @@ class GStreamerCapturePipelineMixin:
         self._gst_teardown_thread = worker
         worker.start()
         budget = float(getattr(CaptureConstants, "TEARDOWN_BUDGET_SEC", 15.0))
+        if state.get("graceful_stop") and state.get("recorder") is not None:
+            budget = min(budget, _RECORDING_STOP_BUDGET_SEC)
         if done.wait(budget):
             return
         try:

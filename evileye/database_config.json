@@ -3,7 +3,9 @@
     "tables": {
       "projects": {
         "project_id": "SERIAL PRIMARY KEY",
-        "creation_time": "timestamp"
+        "creation_time": "timestamp",
+        "project_name": "text",
+        "project_description": "text"
       },
       "jobs": {
         "job_id": "SERIAL PRIMARY KEY",

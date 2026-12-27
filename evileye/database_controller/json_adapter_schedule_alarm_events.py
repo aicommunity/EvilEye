@@ -1,6 +1,5 @@
 import os
 
-import cv2
 
 from evileye.core.event_time import date_folder_from_ts, require_datetime
 from evileye.events_detectors.schedule_alarm_compat import (
@@ -11,7 +10,7 @@ from evileye.events_detectors.schedule_alarm_compat import (
 )
 
 from .db_adapter import DatabaseAdapterBase
-from .event_image_paths import ensure_event_image_dirs, owner_from_event, write_owner_sidecar
+from .event_image_paths import event_image_dirs
 from .image_storage_service import ImageStorageService
 from .json_event_io import append_json_record
 
@@ -42,7 +41,6 @@ class JsonAdapterScheduleAlarmEvents(DatabaseAdapterBase):
         self.table_name = "schedule_alarm_events_json"
 
     def init_impl(self):
-        os.makedirs(self.base_dir, exist_ok=True)
         self._image_storage = ImageStorageService(
             self.image_dir,
             preview_width=320,
@@ -97,7 +95,7 @@ class JsonAdapterScheduleAlarmEvents(DatabaseAdapterBase):
     def _save_images(self, day_dir: str, event, is_update: bool):
         ts = require_datetime(event.time_lost if is_update else (event.time_obj_detected or event.timestamp))
         ts_str = ts.strftime("%Y-%m-%d_%H-%M-%S-%f") if is_update else ts.strftime("%Y-%m-%d_%H-%M-%S.%f")
-        previews_dir, frames_dir = ensure_event_image_dirs(day_dir, is_lost=is_update)
+        previews_dir, frames_dir = event_image_dirs(day_dir, is_lost=is_update)
 
         # ScheduleAlarmEvent carries no frames of its own; images are optional extras.
         image = getattr(event, "img_lost" if is_update else "img_detected", None)
@@ -112,16 +110,7 @@ class JsonAdapterScheduleAlarmEvents(DatabaseAdapterBase):
         preview_rel = os.path.relpath(preview_abs, self.image_dir)
         frame_rel = os.path.relpath(frame_abs, self.image_dir)
 
-        if getattr(self, "_image_storage", None):
-            self._image_storage.save_image_simple(preview_rel, frame_rel, image)
-        else:
-            preview = ImageStorageService.resize_preserving_aspect(image.image.copy(), 320, 240)
-            cv2.imwrite(preview_abs, preview)
-            cv2.imwrite(frame_abs, image.image)
-        owner = owner_from_event(event)
-        write_owner_sidecar(preview_abs, owner)
-        write_owner_sidecar(frame_abs, owner)
-        return preview_rel, frame_rel
+        return self._save_json_images(event, image, preview_rel, frame_rel)
 
 
 # Legacy filenames for readers elsewhere

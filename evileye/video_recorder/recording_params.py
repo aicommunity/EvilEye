@@ -34,6 +34,7 @@ class RecordingParams:
     # Video validation settings
     validate_video_integrity: bool = True  # Enable video file integrity validation
     video_validation_timeout: float = 2.0  # Timeout for video validation in seconds
+    required_mount: str | None = None
 
     @staticmethod
     def from_config(config: Dict[str, Any] | None) -> "RecordingParams":
@@ -52,6 +53,7 @@ class RecordingParams:
                 min_free_space_pct=int(record_cfg.get("min_free_space_pct", 80)),
                 min_file_size_kb=int(record_cfg.get("min_file_size_kb", 500)),
                 out_dir=str(record_cfg.get("out_dir", "videos/recordings")),
+                required_mount=record_cfg.get("required_mount") or None,
                 filename_tmpl=str(record_cfg.get("filename_tmpl", "{source_name}_{start_time}_{seq}.{ext}")),
                 continuous_recording_enabled=bool(record_cfg.get("continuous_recording_enabled", False)),
                 event_recording_enabled=bool(record_cfg.get("event_recording_enabled", False)),
@@ -74,6 +76,7 @@ class RecordingParams:
             min_free_space_pct=int(cfg.get("min_free_space_pct", 80)),
             min_file_size_kb=int(cfg.get("min_file_size_kb", 500)),
             out_dir=str(cfg.get("out_dir", "videos/recordings")),
+            required_mount=cfg.get("required_mount") or None,
             filename_tmpl=str(cfg.get("filename_tmpl", "{source_name}_{start_time}_{seq}.{ext}")),
             continuous_recording_enabled=bool(cfg.get("continuous_recording_enabled", False)),
             event_recording_enabled=bool(cfg.get("event_recording_enabled", False)),
@@ -98,6 +101,7 @@ class RecordingParams:
             min_free_space_pct=int(overrides.get("min_free_space_pct", self.min_free_space_pct)),
             min_file_size_kb=int(overrides.get("min_file_size_kb", self.min_file_size_kb)),
             out_dir=str(overrides.get("out_dir", self.out_dir)),
+            required_mount=overrides.get("required_mount", self.required_mount) or None,
             filename_tmpl=str(overrides.get("filename_tmpl", self.filename_tmpl)),
             continuous_recording_enabled=bool(
                 overrides.get("continuous_recording_enabled", self.continuous_recording_enabled)),

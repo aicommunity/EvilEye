@@ -37,23 +37,24 @@ class EventImageWriter:
             box: Optional[list] = None,
             zone_coords: Optional[list] = None,
             draw_boxes: bool = True,
-    ) -> None:
+    ) -> tuple[bool, bool]:
         if self._db_controller is not None and hasattr(self._db_controller, "_save_image"):
             try:
-                self._db_controller._save_image(
+                saved = self._db_controller._save_image(
                     preview_path,
                     frame_path,
                     image,
                     box,
                     zone_coords=zone_coords,
                 )
-                return
+                # Earlier third-party controllers signalled failure by exception.
+                return saved if isinstance(saved, tuple) else (True, True)
             except Exception as exc:
                 self.logger.warning(
                     "db_controller._save_image failed, using filesystem fallback: %s",
                     exc,
                 )
-        self._storage.save_image(
+        return self._storage.save_image(
             preview_path,
             frame_path,
             image,

@@ -1,6 +1,6 @@
 [Unit]
 Description=EvilEye health watchdog
-After=network.target
+After=network.target evileye-event-health.service
 
 [Service]
 Type=oneshot

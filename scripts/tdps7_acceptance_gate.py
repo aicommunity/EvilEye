@@ -1,100 +1,123 @@
 #!/usr/bin/env python3
-"""Acceptance gate for TD-PS-D6/D7: end-to-end frame-delivery budget.
+"""Measure delivery and end-to-end throughput on an isolated Linux GPU host.
 
-Runs the CURRENT checkout on a reference clip (same harness as
-``scripts/runtime_compare.py``) and fails unless the share of frames that
-reach the tracker output meets the budget. This turns the open acceptance
-criterion ("target FPS/p95/loss budget") into a single hard-gated command for
-the GPU host:
-
-    python scripts/tdps7_acceptance_gate.py --video <clip.mp4> \
-        --min-tracker-ratio 0.92 --runs 3 --seconds 60
-
-Linux only (same constraint as runtime_compare.py: control socket polling).
-Exit code 0 = budget met, 1 = budget missed, 2 = measurement error.
+Exit 0 for a pass, 1 for an unmet budget and 2 for an invalid measurement.
 """
+
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import statistics
+import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __package__:
+    from .runtime_compare import build_config, frame_count, make_clip, run_once
+else:
+    from runtime_compare import build_config, frame_count, make_clip, run_once
 
-from runtime_compare import (  # noqa: E402
-    build_config,
-    make_clip,
-    run_once,
-)
+TREE = Path(__file__).resolve().parents[1]
+
+
+def digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024**2), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def measure(result: dict, minimum: int, frames: int) -> tuple[float, float]:
+    if result.get("timed_out") or result.get("exit") != 0:
+        raise ValueError(f"pipeline failed, exit={result.get('exit')}, timed_out={result.get('timed_out')}")
+    incoming, outgoing = int(result["detector_in"]), int(result["tracker_out"])
+    seconds = float(result["total_sec"])
+    if not minimum <= incoming <= frames or not 0 <= outgoing <= incoming:
+        raise ValueError(f"invalid counters: DetectorsIn={incoming} (expected {minimum}..{frames}), "
+                         f"TrackersOut={outgoing}")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("invalid elapsed time")
+    return outgoing / incoming, outgoing / seconds
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-    )
-    parser.add_argument("--video", required=True, help="reference clip (2688x1520 recommended)")
-    parser.add_argument("--min-tracker-ratio", type=float, default=0.92,
-                        help="budget: TrackersOut/DetectorsIn median across runs (default 0.92 = parity with main)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--video", required=True, help="2688x1520 reference video")
+    parser.add_argument("--min-tracker-ratio", type=float, default=0.92)
+    parser.add_argument("--min-input-frames", type=int, default=810, help="minimum DetectorsIn for every run")
+    parser.add_argument("--min-input-ratio", type=float, default=0.90, help="minimum DetectorsIn / ffprobe frames")
+    parser.add_argument("--min-tracker-fps", type=float, default=0, help="optional median output frames / wall second")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--model", default="models/yolo11m.pt")
     parser.add_argument("--timeout", type=float, default=600)
-    parser.add_argument("--report", help="append a markdown row to this file")
+    parser.add_argument("--report", help="append a Markdown measurement block")
     args = parser.parse_args(argv)
+    if (min(args.runs, args.seconds, args.min_input_frames) < 1
+            or not 0 < args.min_tracker_ratio <= 1 or not 0 < args.min_input_ratio <= 1
+            or not 0 < args.timeout < math.inf or not 0 <= args.min_tracker_fps < math.inf):
+        parser.error("invalid run count, duration or budget")
 
-    tree = Path(__file__).resolve().parents[1]
-    ratios = []
-    # A file inside configs/ makes the pipeline chdir to the repo root, so
-    # relative model paths resolve to <repo>/models. See run_config_helper.
-    config_path = tree / "configs" / "_tdps7_acceptance.json"
-    clip_dir = tree / "logs" / "tdps7_gate"
-    for run in range(1, args.runs + 1):
-        try:
-            clip = make_clip(args.video, args.seconds, clip_dir)
-            config_path.write_text(
-                json.dumps(build_config(tree, clip, args.model, tracker=True)),
-                encoding="utf-8",
-            )
-            result = run_once(tree, config_path, args.timeout)
-        except Exception as exc:
-            print(f"run {run}: measurement error: {exc}")
-            return 2
-        finally:
-            config_path.unlink(missing_ok=True)
-        if result.get("timed_out"):
-            print(f"run {run}: timed out after {args.timeout}s")
-            return 2
-        into_detector = int(result.get("detector_in") or 0)
-        tracker_out = int(result.get("tracker_out") or 0)
-        if into_detector <= 0:
-            print(f"run {run}: detector saw no frames (DetectorsIn=0); aborting")
-            return 2
-        ratio = tracker_out / into_detector
-        ratios.append(ratio)
-        print(f"run {run}: DetectorsIn={into_detector} TrackersOut={tracker_out} ratio={ratio:.3f}")
+    ratios, rates = [], []
+    details = [f"### {datetime.now(timezone.utc).isoformat()}"]
+    status = 2
+    try:
+        # Keep the config under configs/ so relative model paths resolve to this
+        # checkout. Never replace a site config or reuse a concurrent run's clip.
+        with tempfile.TemporaryDirectory(prefix="tdps7_") as folder:
+            clip = make_clip(args.video, args.seconds, Path(folder))
+            frames = frame_count(clip)
+            minimum = max(args.min_input_frames, math.ceil(args.min_input_ratio * frames))
+            if frames < minimum:
+                raise ValueError(f"clip contains {frames} frames, expected at least {minimum}")
+            config = build_config(TREE, clip, args.model, tracker=True)
+            revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=TREE, text=True,
+                                      capture_output=True, check=False).stdout.strip() or "unknown"
+            details.extend([
+                f"- Revision {revision}, model {args.model}, {args.runs} runs of {args.seconds}s",
+                f"- SHA-256 clip {digest(clip)}, model {digest(TREE / args.model)}",
+                (f"- Input {frames} frames, minimum {minimum}, delivery >= {args.min_tracker_ratio:.4f}, "
+                 f"output >= {args.min_tracker_fps:.3f} FPS"),
+            ])
+            with tempfile.NamedTemporaryFile(dir=TREE / "configs", prefix="_tdps7_", suffix=".json",
+                                             delete=False, mode="w", encoding="utf-8") as file:
+                config_path = Path(file.name)
+            try:
+                config_path.write_text(json.dumps(config), encoding="utf-8")
+                for run in range(1, args.runs + 1):
+                    result = run_once(TREE, config_path, args.timeout)
+                    ratio, fps = measure(result, minimum, frames)
+                    ratios.append(ratio)
+                    rates.append(fps)
+                    details.append(f"- Run {run} exit=0, DetectorsIn={result['detector_in']}, "
+                                   f"TrackersOut={result['tracker_out']}, wall={result['total_sec']}s, "
+                                   f"delivery={ratio:.4f}, output={fps:.3f} FPS")
+            finally:
+                config_path.unlink(missing_ok=True)
+        median = statistics.median(ratios)
+        fps = statistics.median(rates)
+        status = int(median < args.min_tracker_ratio or fps < args.min_tracker_fps)
+        details.append(f"- Median delivery {median:.4f}, output {fps:.3f} FPS. {'FAIL' if status else 'PASS'}")
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        details.append(f"- ERROR after {len(ratios)} valid runs. {exc}")
 
-    median = statistics.median(ratios)
-    verdict = "PASS" if median >= args.min_tracker_ratio else "FAIL"
-    print(f"median tracker-delivery ratio: {median:.3f} (budget >= {args.min_tracker_ratio:.3f}) -> {verdict}")
-
+    print("\n".join(details))
     if args.report:
-        import time
-
         report = Path(args.report)
-        line = (
-            f"| {time.strftime('%Y-%m-%d %H:%M')} | {tree} | "
-            f"{median:.3f} | {', '.join(f'{r:.3f}' for r in ratios)} | "
-            f">= {args.min_tracker_ratio:.3f} | {verdict} |\n"
-        )
-        header = "| when | tree | median | runs | budget | verdict |\n|---|---|---|---|---|---|\n"
-        if not report.exists():
-            report.write_text(header, encoding="utf-8")
-        with report.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-
-    return 0 if verdict == "PASS" else 1
+        try:
+            report.parent.mkdir(parents=True, exist_ok=True)
+            with report.open("a", encoding="utf-8") as stream:
+                stream.write("\n".join(details) + "\n\n")
+        except OSError as exc:
+            print(f"Report write failed: {exc}", file=sys.stderr)
+            return 2
+    return status
 
 
 if __name__ == "__main__":
