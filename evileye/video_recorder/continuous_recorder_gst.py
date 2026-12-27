@@ -553,6 +553,11 @@ class GstContinuousRecorder(VideoRecorderBase):
         self._check_thread = threading.Thread(target=_worker, name=tname, daemon=True)
         self._check_thread.start()
 
+    @property
+    def has_muxed_input(self) -> bool:
+        """A buffer has reached the recording queue's output in this session."""
+        return self._session_has_buffer
+
     def on_frame(self, frame) -> None:
         # GStreamer branch records internally; no Python-frame feed required.
         return

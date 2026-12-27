@@ -88,7 +88,7 @@ def test_stop_with_pipeline_sends_eos_before_disabling_recording_branch(tmp_path
     assert recorder._refs is None
 
 
-@pytest.mark.parametrize("outcome", ["closed", "eof", "timeout", "error", "rejected", "other_pipeline"])
+@pytest.mark.parametrize("outcome", ["closed", "eof", "timeout", "error", "rejected", "other_pipeline", "empty"])
 def test_normal_stop_requires_pipeline_eos_before_null(monkeypatch, outcome):
     from threading import Event, RLock
     from types import SimpleNamespace
@@ -117,7 +117,7 @@ def test_normal_stop_requires_pipeline_eos_before_null(monkeypatch, outcome):
     capture._set_gst_state_null_bounded = lambda *a, **k: trace.append("null") or True
     capture._gst_continuous_recorder = recorder = GstContinuousRecorder()
     recorder._refs = Mock()
-    recorder._session_has_buffer = True
+    recorder._session_has_buffer = outcome != "empty"
     recorder._detach_recording_branch_preserving_splitmux = Mock(return_value=False)
     capture._eos_generation = 3 if outcome == "eof" else 2
     pad = pipeline.get_by_name.return_value.get_static_pad.return_value
@@ -137,6 +137,9 @@ def test_normal_stop_requires_pipeline_eos_before_null(monkeypatch, outcome):
     capture._native_teardown_body(state, join_main_loop=False)
 
     assert recorder._refs is None
+    if outcome == "empty":
+        pad.send_event.assert_not_called()
+        bus.timed_pop_filtered.assert_not_called()
     if outcome in ("closed", "eof"):
         expected = ["eos", "wait"] if outcome == "closed" else []
         assert trace == ["unwatch", *expected, "flush", "null"]

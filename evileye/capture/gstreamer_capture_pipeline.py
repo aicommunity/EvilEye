@@ -1525,12 +1525,21 @@ class GStreamerCapturePipelineMixin:
 
         # A flush or NULL before confirmed EOS can truncate the open MP4.
         # Reconnect, cancellation and failed drains keep the detached fallback.
-        had_recorder = state.get("recorder") is not None
+        recorder = state.get("recorder")
+        had_recorder = recorder is not None
         drained = False
         if had_recorder and state.get("graceful_stop") and not abandoned:
-            drained = state.get("already_eos") or self._drain_recording_on_stop(pipeline, bus)
+            # A negotiating RTSP source may never have produced a GOP. Sending
+            # EOS into that empty splitmuxsink can abort the entire process
+            # in check_completed_gop. Use the existing detach path instead.
+            has_input = getattr(recorder, "has_muxed_input", True)
+            drained = state.get("already_eos") or (
+                has_input and self._drain_recording_on_stop(pipeline, bus)
+            )
             if drained:
                 self.logger.info("Recording EOS confirmed for %s", self.source_names)
+            elif not has_input:
+                self.logger.info("Skipping EOS for recording without input for %s", self.source_names)
             else:
                 self.logger.warning("Recording EOS unconfirmed on shutdown for %s", self.source_names)
         if bus is not None:
