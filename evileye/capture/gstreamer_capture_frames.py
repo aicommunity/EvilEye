@@ -609,6 +609,9 @@ class GStreamerCaptureFramesMixin:
             recovering = getattr(self, "_capture_down_since", None) is not None
             if recovering and getattr(self, "_down_generation", None) == self._pipeline_generation:
                 return False
+            if getattr(self, "_pending_rtsp_codec", None) is not None:
+                self._rtsp_codec_hint = self._pending_rtsp_codec
+                self._pending_rtsp_codec = None
             self._capture_down_since = None
             self._pipeline_null_abandoned = False
             self.is_working = True

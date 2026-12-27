@@ -608,17 +608,29 @@ class GStreamerCapturePipelineMixin:
             f"{base_rtsp} ! rtph265depay ! h265parse ! avdec_h265{common_tail}"
         )
 
-        # Starting PLAYING is asynchronous for RTSP, so the first candidate must
-        # match the common codec or the pipeline can reconnect forever before a
-        # later candidate gets a chance. Prefer H.264 when no camera credentials
-        # identify the H.265-oriented camera configuration; keep the established
-        # H.265-first order for authenticated cameras.
-        if self.username and self.password:
+        # Preserve the initial order. PLAYING is asynchronous: a codec mismatch
+        # can surface on the bus after this candidate loop has already returned.
+        preferred = getattr(self, "_rtsp_codec_hint", None)
+        if preferred == "h265" or (preferred is None and self.username and self.password):
             candidates.extend((h265_candidate, h264_candidate))
         else:
             candidates.extend((h264_candidate, h265_candidate))
 
         return candidates
+
+    def _retry_other_rtsp_codec(self, bus, debug: str) -> bool:
+        """Only change the next attempt for an unlinked, still negotiating source."""
+        if self.source_type != CaptureDeviceType.IpCamera or "not-linked" not in debug.lower():
+            return False
+        with self.conn_mutex:
+            codec = getattr(self, "_pending_rtsp_codec", None)
+            if codec is None or bus != self.bus:
+                return False
+            self._pending_rtsp_codec = None
+            self._rtsp_codec_hint = "h264" if codec == "h265" else "h265"
+        self.logger.info("RTSP input did not link for %s, trying %s on reconnect",
+                         self.source_names, self._rtsp_codec_hint)
+        return True
 
     def _gst_has(self, element_name: str) -> bool:
         """Check if GStreamer element factory exists."""
@@ -752,6 +764,7 @@ class GStreamerCapturePipelineMixin:
 
                                 # Setup bus
                                 self.bus = self.pipeline.get_bus()
+                                self._pending_rtsp_codec = "h265" if " ! rtph265depay !" in candidate_str else "h264"
                                 if self.bus is not None:
                                     try:
                                         self.bus.add_signal_watch()
@@ -1145,6 +1158,7 @@ class GStreamerCapturePipelineMixin:
                     return
                 err_str = str(err)
                 debug_str = str(debug)
+                retry_codec = self._retry_other_rtsp_codec(bus, debug_str)
 
                 # Проверяем, является ли это "Internal data stream error" от udpsrc
                 is_udp_stream_error = (
@@ -1155,7 +1169,7 @@ class GStreamerCapturePipelineMixin:
                 # Получаем значение ignore_udp_stream_errors из конфига
                 ignore_udp_errors = getattr(self.capture_config, 'ignore_udp_stream_errors', True)
 
-                if is_udp_stream_error and ignore_udp_errors:
+                if is_udp_stream_error and ignore_udp_errors and not retry_codec:
                     # Это временная потеря UDP пакетов - не критично
                     now = time.time()
                     self._udp_error_count += 1

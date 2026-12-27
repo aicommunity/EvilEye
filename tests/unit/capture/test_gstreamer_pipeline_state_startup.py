@@ -32,6 +32,40 @@ def test_rtsp_tcp_is_per_source_and_survives_candidate_rebuild(monkeypatch):
         instance.set_params_impl()
 
 
+@pytest.mark.parametrize("initial,other", [("h265", "h264"), ("h264", "h265")])
+def test_rtsp_async_link_failure_retries_other_codec_until_first_sample(initial, other):
+    from threading import RLock
+    from unittest.mock import Mock
+
+    from evileye.capture.video_capture_base import CaptureDeviceType
+    from evileye.capture.video_capture_gstreamer import VideoCaptureGStreamer
+
+    capture = VideoCaptureGStreamer.__new__(VideoCaptureGStreamer)
+    capture.source_type = CaptureDeviceType.IpCamera
+    capture.source_address = "rtsp://localhost/test"
+    capture.username = capture.password = "test" if initial == "h265" else ""
+    capture.source_names = ["test"]
+    capture.recording_params = SimpleNamespace(enabled=False)
+    capture.logger = Mock()
+    capture.conn_mutex = RLock()
+    capture.bus = object()
+    capture._rtsp_protocol = "tcp"
+    capture._pending_rtsp_codec = initial
+    failure = "streaming stopped, reason not-linked (-1)"
+    assert f"rtp{initial}depay" in capture._build_pipeline_candidates()[0]
+    assert not capture._retry_other_rtsp_codec(object(), failure)
+    assert not capture._retry_other_rtsp_codec(capture.bus, "UDP timeout")
+    assert capture._retry_other_rtsp_codec(capture.bus, failure)
+    assert not capture._retry_other_rtsp_codec(capture.bus, failure)
+    candidates = capture._build_pipeline_candidates()
+    assert f"rtp{other}depay" in candidates[0]
+    assert all("protocols=tcp " in s for s in candidates)
+    capture._pending_rtsp_codec = other
+    assert capture._note_capture_up()
+    assert not capture._retry_other_rtsp_codec(capture.bus, failure)
+    assert f"rtp{other}depay" in capture._build_pipeline_candidates()[0]
+
+
 class _Pipeline:
     def __init__(self, set_state_result, get_state_result=None):
         self.set_state_result = set_state_result
