@@ -5,13 +5,13 @@ import concurrent.futures
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
-import tomllib
 import urllib.parse
 import zipfile
+from pathlib import Path
 
-from wheel_app import ROOT, CACHE, build
+import tomllib
+from wheel_app import CACHE, ROOT, build
 
 BASE = ROOT / "installer"
 CONFIG = tomllib.loads((BASE / "payload.toml").read_text("utf8"))
@@ -34,7 +34,14 @@ def inventory():
             sha, url = line.split()
             name = urllib.parse.unquote(url.rsplit("/", 1)[1])
             row = rows.setdefault(
-                name, dict(kind="wheel", file=name, url=url, sha256=sha, profiles=[])
+                name,
+                {
+                    "kind": "wheel",
+                    "file": name,
+                    "url": url,
+                    "sha256": sha,
+                    "profiles": [],
+                },
             )
             if row["sha256"] != sha or Path(name).name != name:
                 raise ValueError(name)
@@ -96,7 +103,7 @@ def parts(path, dest, limit):
             target = dest / name
             if not target.exists() or digest(target) != h:
                 target.write_bytes(data)
-            result.append(dict(file=name, size=len(data), sha256=h))
+            result.append({"file": name, "size": len(data), "sha256": h})
     return result
 
 
@@ -131,34 +138,34 @@ def compile_exe(output, resources):
 def assemble(wheel, rows, variant, commit):
     dest = OUT / variant
     dest.mkdir(exist_ok=True, parents=True)
-    manifest = dict(
-        schema_version=1,
-        manifest_protocol=1,
-        version=VERSION,
-        build_id=commit,
-        distribution_type=variant,
-        python=dict(version=CONFIG["product"]["python_version"], abi="cp311"),
-        architecture="win-x64",
-        release={},
-        profiles={"cpu": {}, "cuda": {}},
-        artifacts=[],
-    )
+    manifest = {
+        "schema_version": 1,
+        "manifest_protocol": 1,
+        "version": VERSION,
+        "build_id": commit,
+        "distribution_type": variant,
+        "python": {"version": CONFIG["product"]["python_version"], "abi": "cp311"},
+        "architecture": "win-x64",
+        "release": {},
+        "profiles": {"cpu": {}, "cuda": {}},
+        "artifacts": [],
+    }
     bundle = CACHE / (variant + ".zip")
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as z:
         for row in [
             *rows,
-            dict(file=wheel.name, sha256=digest(wheel), kind="wheel", url=""),
+            {"file": wheel.name, "sha256": digest(wheel), "kind": "wheel", "url": ""},
         ]:
             path = CACHE / row["file"]
-            a = dict(
-                id=path.name,
-                file=path.name,
-                profiles=row.get("profiles", ["common"]),
-                size=path.stat().st_size,
-                sha256=row["sha256"],
-                kind=row["kind"],
-                sources=[],
-            )
+            a = {
+                "id": path.name,
+                "file": path.name,
+                "profiles": row.get("profiles", ["common"]),
+                "size": path.stat().st_size,
+                "sha256": row["sha256"],
+                "kind": row["kind"],
+                "sources": [],
+            }
             if variant == "full":
                 a["full_parts"] = parts(
                     path, dest, CONFIG["product"]["part_limit_bytes"]
@@ -192,7 +199,12 @@ def assemble(wheel, rows, variant, commit):
         },
     )
     print(exe, digest(exe), flush=True)
-    return dict(name=exe.name, sha256=digest(exe), commit=commit, variant=variant)
+    return {
+        "name": exe.name,
+        "sha256": digest(exe),
+        "commit": commit,
+        "variant": variant,
+    }
 
 
 def main():

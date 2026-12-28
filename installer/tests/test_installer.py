@@ -46,9 +46,11 @@ class TestInstaller(unittest.TestCase):
             name = "EvilEyeSetup-1.0.0-x64-lite.exe"
             exe = d / name
             exe.write_bytes(b"lite")
-            info = dict(
-                name=name, variant="lite", sha256=hashlib.sha256(b"lite").hexdigest()
-            )
+            info = {
+                "name": name,
+                "variant": "lite",
+                "sha256": hashlib.sha256(b"lite").hexdigest(),
+            }
             self.assertEqual(candidate(d, info, "1.0.0"), exe)
             for extra in ("Full.exe", "full.bin", "log.txt"):
                 (d / extra).touch()
@@ -67,12 +69,12 @@ class TestInstaller(unittest.TestCase):
             cfg = site / "configs/single_video.json"
             original = cfg.read_bytes()
             self.assertFalse(json.loads(original)["controller"]["use_database"])
-            db = dict(
-                database_name="example",
-                port=5510,
-                host_name="localhost",
-                password="test-secret",
-            )
+            db = {
+                "database_name": "example",
+                "port": 5510,
+                "host_name": "localhost",
+                "password": "test-secret",
+            }
             demo(site, pkg, db)
             self.assertEqual(cfg.read_bytes(), original)
             cfg.unlink()

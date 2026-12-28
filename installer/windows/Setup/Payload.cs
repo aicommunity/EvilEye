@@ -138,13 +138,12 @@ namespace EvilEye.Setup
             if (byId.Count == 0) throw new InvalidDataException("Манифест не содержит файлов для установки.");
         }
 
-        /// <summary>Клиентский установщик содержит только профиль client, полный — только профили всей системы и клиента.</summary>
         public bool HasProfile(string profile)
         {
             return Json.Obj(Json.Obj(manifest, "profiles"), profile) != null;
         }
 
-        public bool ClientOnly { get { return !HasProfile("cpu") && !HasProfile("cuda"); } }
+
 
         public List<Artifact> ArtifactsFor(string profile)
         {

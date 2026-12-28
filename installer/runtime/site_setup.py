@@ -3,7 +3,6 @@
 import contextlib
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import socket
@@ -12,6 +11,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from pathlib import Path
 
 
 def run(*args, **kw):
@@ -82,13 +82,13 @@ def local_database(archive, site, port):
     data = base / "data"
     ctl = base / "pgsql/bin/pg_ctl.exe"
     password = secrets.token_urlsafe(32)
-    cfg = dict(
-        host_name="127.0.0.1",
-        port=port,
-        user_name="postgres",
-        password=password,
-        database_name="postgres",
-    )
+    cfg = {
+        "host_name": "127.0.0.1",
+        "port": port,
+        "user_name": "postgres",
+        "password": password,
+        "database_name": "postgres",
+    }
     registered = False
     base.mkdir(parents=True)
     try:
@@ -162,7 +162,7 @@ def local_database(archive, site, port):
         yield cfg
         write_json(
             site / "local-postgresql.json",
-            dict(service=name, directory=str(base), port=port),
+            {"service": name, "directory": str(base), "port": port},
         )
     except BaseException:
         if registered:
@@ -173,9 +173,10 @@ def local_database(archive, site, port):
 
 
 def _populate(site, work, options):
-    import evileye
-    import torch
     import onnxruntime as ort
+    import torch
+
+    import evileye
 
     if options["profile"] == "cuda":
         if (

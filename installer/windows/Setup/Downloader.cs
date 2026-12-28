@@ -25,8 +25,8 @@ namespace EvilEye.Setup
 
         static Downloader()
         {
-            // TLS 1.2 (и 1.3, где есть) — PyPI и GitHub другого не принимают
-            ServicePointManager.SecurityProtocol = SecurityProtocolType.SystemDefault;
+            // TLS 1.2 — PyPI и GitHub другого не принимают
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
             if (WebRequest.DefaultWebProxy != null) WebRequest.DefaultWebProxy.Credentials = CredentialCache.DefaultCredentials;
         }
 

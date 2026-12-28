@@ -1,7 +1,11 @@
 """Build the UI and a Windows-only wheel from tracked sources."""
 
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
 from pathlib import Path
-import shutil, subprocess, sys, tempfile, zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / "installer/.cache"

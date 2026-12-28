@@ -1,9 +1,9 @@
 """Run only on a disposable installed test site, using its own Python."""
 
-from pathlib import Path
 import json
 import os
 import sys
+from pathlib import Path
 
 
 def offline(event, args):
@@ -32,9 +32,9 @@ def main():
     )
     sys.addaudithook(offline)
     import cv2
-    import torch
     import numpy as np
     import onnxruntime as ort
+    import torch
     from ultralytics import YOLO
 
     cuda = info["Profile"] == "cuda"

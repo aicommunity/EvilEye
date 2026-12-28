@@ -2,19 +2,19 @@
 
 import contextlib
 import json
-from pathlib import Path
+import os
 import re
 import shutil
 import socket
 import subprocess
 import sys
 import time
-import os
+from pathlib import Path
 
 root = Path(__file__).resolve().parent
 assert (root / ".evileye-test").is_file()
 sys.path.insert(0, str(root))
-from site_setup import local_database, connect
+from site_setup import connect, local_database
 
 
 def test_database():

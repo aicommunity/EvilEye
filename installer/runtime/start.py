@@ -1,9 +1,9 @@
 """Run the server in the launcher's child process with valid UTF-8 output streams."""
 
 import os
-from pathlib import Path
 import runpy
 import sys
+from pathlib import Path
 
 log = Path(os.environ["EVILEYE_SITE_DIR"]) / "logs"
 log.mkdir(exist_ok=True)
@@ -11,10 +11,10 @@ sys.stdout = sys.stderr = (log / "server-startup.log").open(
     "a", encoding="utf-8", buffering=1
 )
 # Signal the event loop in its own process, allowing uvicorn lifespan cleanup.
+import _thread
 import signal
 import threading
 import time
-import _thread
 
 
 def listen():
