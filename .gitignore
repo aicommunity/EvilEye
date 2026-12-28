@@ -193,3 +193,9 @@ certs/*.key
 /reports/ipc_kpi_gate_*/
 /reports/poly_videos_mode_compare/
 web_*.json.lock
+
+!installer/build/
+!installer/build/*.py
+/installer/.cache/
+/installer/dist/
+/installer/private/

@@ -172,8 +172,12 @@ class VideoCaptureBase(EvilEyeBase):
                     return None
                 continue
             if not self.get_init_flag():
-                # Reconnect loop owns recovery for IP cameras; competing init()
-                # calls tear down brand-new pipelines and orphan Gst memory.
+                # The OpenCV file-loop reset temporarily clears capture after
+                # release(). Only the reset owner may reinitialize it then.
+                if getattr(self, "_reset_in_progress", False):
+                    if self.stop_event.wait(0.01):
+                        return None
+                    continue
                 if getattr(self, "_reconnecting", False):
                     if self.stop_event.wait(1.0):
                         return None

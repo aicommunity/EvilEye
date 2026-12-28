@@ -1,0 +1,90 @@
+[product]
+name = "EvilEye"
+python_version = "3.11.18"
+python_abi = "cp311"
+architecture = "win-x64"
+part_limit_bytes = 536870912
+
+[[artifact]]
+kind = "python"
+file = "python.tgz"
+url = "https://github.com/astral-sh/python-build-standalone/releases/download/20261201/cpython-3.11.18%2B20261201-x86_64-pc-windows-msvc-install_only.tar.gz"
+sha256 = "d43c7fd5ee3382cc92cdc4f7de18d075f9d8354565a7d47b2ca8d83ae0750e0d"
+
+[[artifact]]
+kind = "vcredist"
+file = "vc_redist.x64.exe"
+url = "https://download.visualstudio.microsoft.com/download/pr/e9604e21-4b79-4096-a4b3-1b63d4b55b4d/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
+sha256 = "cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"
+
+[[artifact]]
+kind = "postgres"
+file = "postgresql.zip"
+url = "https://get.enterprisedb.com/postgresql/postgresql-17.5-1-windows-x64-binaries.zip"
+sha256 = "795196df1b2855fd0c7fb52629c6cc16acaa85819912e732bd4c46863e77eb30"
+
+[[artifact]]
+kind = "video"
+file = "6p-c0.avi"
+url = "https://github.com/aicommunity/EvilEye/releases/download/dev/6p-c0.avi"
+sha256 = "0ea883222b6518a321d081b2e5570c0b02d568b5cc7cb70b6b72d4af8d50d8a9"
+
+[[artifact]]
+kind = "video"
+file = "6p-c1.avi"
+url = "https://github.com/aicommunity/EvilEye/releases/download/dev/6p-c1.avi"
+sha256 = "17e497340d92291793649dd378923c717eb2f7a0a419419041d9d9415f8b534f"
+
+[[artifact]]
+kind = "model"
+file = "osnet_ain_x1_0_M.onnx"
+url = "https://github.com/aicommunity/EvilEye/releases/download/dev/osnet_ain_x1_0_M.onnx"
+sha256 = "6bf7c1cafc0eafa8a8ce44186bff31fba387d468dccbb87ff589aef279f4495a"
+
+[[artifact]]
+kind = "video"
+file = "planes_sample.mp4"
+url = "https://github.com/aicommunity/EvilEye/releases/download/dev/planes_sample.mp4"
+sha256 = "e09a71208e702fa9eef966f37ba5d111fed7492f687e4e34c9a376f75ad6af7f"
+
+[[artifact]]
+kind = "video"
+file = "sample_split.mp4"
+url = "https://github.com/aicommunity/EvilEye/releases/download/dev/sample_split.mp4"
+sha256 = "61a8e45b4d3f608b1943524c151fa6bbdfb0c3b6d84eac0be189d3c9450d2d97"
+
+[[artifact]]
+kind = "model"
+file = "yolov8n.pt"
+url = "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt"
+sha256 = "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36"
+
+[[artifact]]
+kind = "model"
+file = "yolo11n.pt"
+url = "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt"
+sha256 = "0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1"
+
+[[artifact]]
+kind = "model"
+file = "rtdetr-l.pt"
+url = "https://github.com/ultralytics/assets/releases/download/v8.3.0/rtdetr-l.pt"
+sha256 = "6de60b10d4bc566f00cda0f5b4d64afe4b66d48dc9695d2171effb7859d8e73f"
+
+[[artifact]]
+kind = "model"
+file = "rtdetr-x.pt"
+url = "https://github.com/ultralytics/assets/releases/download/v8.3.0/rtdetr-x.pt"
+sha256 = "81071ffee0986edff2dd2d790da364843b66717cdc61d9491edb50790fd3345b"
+
+[[artifact]]
+kind = "model"
+file = "rf-detr-nano.pth"
+url = "https://repo.roboflow.com/rfdetr/nano_coco/checkpoint_best_regular.pth"
+sha256 = "d8d6b9ee57d4d0ed2b1f305163624712a0532cb7bce0c747317984fc5457440d"
+
+[[artifact]]
+kind = "model"
+file = "y8mhardhats.pt"
+url = ""
+sha256 = "4fe9869e277ff925f65dc4a4e182bd31011f0676eb5789098eaaecff10885b60"
