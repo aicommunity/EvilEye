@@ -1,5 +1,7 @@
 # Windows: native pip install
 
+For the Windows x64 Lite and Full installer candidates, see the [installer guide](../installer/README.md) and [validation report](../installer/VALIDATION.ru.md).
+
 Supported path for running EvilEye directly on Windows (no Docker).
 
 ## Requirements
