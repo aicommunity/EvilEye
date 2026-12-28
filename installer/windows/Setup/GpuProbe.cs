@@ -146,7 +146,7 @@ namespace EvilEye.Setup
                             if (GetMemory(device, out memory) == 0) item["memory_mib"] = (long)(memory.Total / (1024UL * 1024UL));
                             item["driver_version"] = driver;
                             item["nvidia"] = true;
-                            item["cuda_capable"] = hasCapability && (major >= 6);
+                            item["cuda_capable"] = hasCapability && (major > 7 || major == 7 && minor >= 5);
                             nvidia.Add(item);
                         }
                 }
@@ -194,7 +194,7 @@ namespace EvilEye.Setup
                             cudaDevices.Add(new Dictionary<string, object>
                             {
                                 { "ordinal", ordinal }, { "compute_capability", major + "." + minor },
-                                { "cuda_capable", major >= 6 },
+                                { "cuda_capable", major > 7 || major == 7 && minor >= 5 },
                             });
                             cudaCapabilities.Add(Tuple.Create(major, minor));
                         }
@@ -214,18 +214,18 @@ namespace EvilEye.Setup
             }
 
             Version parsed;
-            bool driverOk = Version.TryParse(driver, out parsed) && parsed >= new Version(528, 33);
-            bool capable = cudaCapabilities.Any(x => x.Item1 >= 6);
+            bool driverOk = Version.TryParse(driver, out parsed) && parsed >= new Version(570, 65);
+            bool capable = cudaCapabilities.Any(x => x.Item1 > 7 || x.Item1 == 7 && x.Item2 >= 5);
             bool supported = IsCudaSupported(nvidia.Count, driver, cudaDriverInitialized, cudaDeviceCount, cudaCapabilities);
-            string reason = supported ? "Обнаружена NVIDIA с compute capability ≥ 6.0 и драйвером " + driver + "."
+            string reason = supported ? "Обнаружена NVIDIA с compute capability ≥ 7.5 и драйвером " + driver + "."
                 : nvidia.Count == 0 ? (adapters.Any(x => Convert.ToBoolean(((Dictionary<string, object>)x)["nvidia"]))
-                    ? "NVIDIA найдена, но NVML не предоставил сведения об устройстве; расчёты пойдут на процессоре."
-                    : "Совместимая NVIDIA GPU не найдена; с AMD и Intel расчёты идут на процессоре.")
-                : !driverOk ? "Драйвер NVIDIA " + (driver.Length == 0 ? "не определён" : driver) + "; CUDA требует не ниже 528.33."
-                : !cudaDriverInitialized ? "CUDA Driver API не инициализировался; расчёты пойдут на процессоре."
-                : cudaDeviceCount == 0 ? "CUDA Driver API не обнаружил устройство; расчёты пойдут на процессоре."
-                : !capable ? "Compute capability NVIDIA ниже 6.0 или не определена; расчёты пойдут на процессоре."
-                : "NVML не подтвердил NVIDIA GPU; расчёты пойдут на процессоре.";
+                    ? "NVIDIA найдена, но NVML не предоставил сведения об устройстве; рекомендуется CPU."
+                    : "Совместимая NVIDIA GPU не найдена; AMD и Intel используют CPU.")
+                : !driverOk ? "Драйвер NVIDIA " + (driver.Length == 0 ? "не определён" : driver) + "; CUDA требует не ниже 570.65."
+                : !cudaDriverInitialized ? "CUDA Driver API не инициализировался; рекомендуется CPU."
+                : cudaDeviceCount == 0 ? "CUDA Driver API не обнаружил устройство; рекомендуется CPU."
+                : !capable ? "Compute capability NVIDIA ниже 7.5 или не определена; рекомендуется CPU."
+                : "NVML не подтвердил NVIDIA GPU; рекомендуется CPU.";
             return new Dictionary<string, object>
             {
                 { "cuda_supported", supported }, { "recommended_profile", supported ? "cuda" : "cpu" },
@@ -241,9 +241,9 @@ namespace EvilEye.Setup
         {
             Version parsed;
             return nvidiaDeviceCount > 0 && Version.TryParse(driverVersion, out parsed) &&
-                parsed >= new Version(528, 33) && cudaDriverInitialized && cudaDeviceCount > 0 &&
+                parsed >= new Version(570, 65) && cudaDriverInitialized && cudaDeviceCount > 0 &&
                 capabilities != null && capabilities.Any(x => x != null &&
-                    (x.Item1 >= 6));
+                    (x.Item1 > 7 || x.Item1 == 7 && x.Item2 >= 5));
         }
     }
 }
